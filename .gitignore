@@ -62,3 +62,6 @@ Thumbs.db
 # Database dumps can contain staff password hashes and customer phone numbers
 /backend/database/*.sql
 !/backend/database/update_product_images.sql
+
+# Server upload packages (built locally, never committed)
+/deploy/
