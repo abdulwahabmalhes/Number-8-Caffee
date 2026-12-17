@@ -46,23 +46,15 @@ class _LoyaltyPunchScreenState extends ConsumerState<LoyaltyPunchScreen> {
     }
 
     try {
-      final res = await ApiClient.instance.get('/orders');
-      if (res.data['success'] && mounted) {
-        final orders = res.data['orders'] as List<dynamic>;
-        int totalCups = 0;
-        for (var o in orders) {
-          if (o['payment_status'] == 'paid') {
-            final items = o['items'] as List<dynamic>? ?? [];
-            for (var item in items) {
-              totalCups += (item['quantity'] as num?)?.toInt() ?? 1;
-            }
-          }
-        }
+      // Server applies the same rules as checkout (cups on paid orders, redeemed rewards subtracted).
+      final res = await ApiClient.instance.get('/loyalty/status');
+      if (res.data['success'] == true && mounted) {
+        final target = (res.data['target_cups'] as num?)?.toInt() ?? _targetCups;
+        final progress = (res.data['progress'] as num?)?.toInt() ?? 0;
+        final available = (res.data['rewards_available'] as num?)?.toInt() ?? 0;
         setState(() {
-          _completedCups = totalCups % _targetCups;
-          if (_completedCups == 0 && totalCups > 0) {
-            _completedCups = _targetCups;
-          }
+          _targetCups = target > 0 ? target : _targetCups;
+          _completedCups = available > 0 ? _targetCups : progress;
           _isLoading = false;
         });
       }
@@ -163,7 +155,7 @@ class _LoyaltyPunchScreenState extends ConsumerState<LoyaltyPunchScreen> {
                                       boxShadow: [
                                         if (isFilled)
                                           BoxShadow(
-                                            color: Colors.black.withOpacity(0.08),
+                                            color: Colors.black.withValues(alpha: 0.08),
                                             blurRadius: 4,
                                           ),
                                       ],

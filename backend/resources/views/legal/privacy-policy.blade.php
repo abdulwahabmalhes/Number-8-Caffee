@@ -179,7 +179,7 @@
                     <li><strong>بيانات الحساب:</strong> الاسم ورقم الهاتف لإنشاء الحساب ومصادقة الدخول وإشعارات الطلب.</li>
                     <li><strong>تفاصيل الطلبات:</strong> المشروبات والمنتجات المطلوبة، رمز الطاولة داخل الكافيه، أو تفاصيل لوحة المركبة عند اختيار خدمة طلبات السيارة (Car Pickup).</li>
                     <li><strong>أذونات الجهاز (الكاميرا):</strong> نطلب إذن الوصول إلى الكاميرا فقط عند رغبتك بمسح رمز الاستجابة السريعة (QR Code) الموجود على الطاولات داخل الكافيه لمعرفة رقم طاولتك وتقديم الطلب إليها. لا نقوم بتسجيل أو حفظ أي صور أو فيديوهات من الكاميرا إطلاقاً.</li>
-                    <li><strong>بيانات الدفع:</strong> تتم معالجة عمليات الدفع بالبطاقات الائتمانية عبر بوابة دفع عالمية آمنة (Stripe) وفق أعلى معايير الأمان (PCI-DSS)، ولا نقوم بالاطلاع على أرقام بطاقاتك المصرفية أو تخزينها على خوادمنا.</li>
+                    <li><strong>بيانات الدفع:</strong> تتم معالجة عمليات الدفع بالبطاقات الائتمانية عبر بوابة دفع آمنة ومعتمدة (Nomod) وفق أعلى معايير الأمان (PCI-DSS)، ولا نقوم بالاطلاع على أرقام بطاقاتك المصرفية أو تخزينها على خوادمنا.</li>
                 </ul>
             </div>
 
@@ -217,7 +217,7 @@
                     <li><strong>Account Information:</strong> Name and phone number used for account verification and order tracking.</li>
                     <li><strong>Order & Fulfillment Details:</strong> Items ordered, table number (when dining in), or vehicle details/plate number (when choosing Car Delivery service).</li>
                     <li><strong>Camera Access Permission:</strong> We request camera access exclusively to allow you to scan table QR codes inside our cafe. We never record, upload, or store camera feeds or images.</li>
-                    <li><strong>Payment Information:</strong> All card payments are processed securely through certified PCI-DSS compliant payment gateways (e.g., Stripe / Apple Pay). We never store your full card credentials on our servers.</li>
+                    <li><strong>Payment Information:</strong> All card payments are processed securely through certified PCI-DSS compliant payment gateways (e.g., Nomod / Apple Pay / Google Pay). We never store your full card credentials on our servers.</li>
                 </ul>
             </div>
 

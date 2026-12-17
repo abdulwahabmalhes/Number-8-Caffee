@@ -4,6 +4,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:dio/dio.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/theme.dart';
 import '../core/api_client.dart';
 import '../providers/locale_provider.dart';
@@ -13,14 +14,18 @@ import '../providers/auth_provider.dart';
 import 'phone_auth_screen.dart';
 import 'order_tracking_screen.dart';
 
-enum PaymentType { stripe, n8Wallet, cashOnDelivery }
+enum PaymentType { online, n8Wallet, cashOnDelivery }
 
 class PaymentScreen extends ConsumerStatefulWidget {
   final double totalAmount;
+  final String? couponCode;
+  final bool redeemLoyalty;
 
   const PaymentScreen({
     super.key,
     required this.totalAmount,
+    this.couponCode,
+    this.redeemLoyalty = false,
   });
 
   @override
@@ -28,29 +33,70 @@ class PaymentScreen extends ConsumerStatefulWidget {
 }
 
 class _PaymentScreenState extends ConsumerState<PaymentScreen> {
-  PaymentType _selectedType = PaymentType.stripe;
+  PaymentType _selectedType = PaymentType.online;
   bool _isProcessing = false;
   String _processingMessage = '';
 
-  // Stripe Configuration Status
-  bool _isStripeConfigured = true;
-  bool _isStripeLive = false;
-  String _publishableKey = 'pk_test_51U84ak51MrrQCtiRqL8XS3ZmSY0XsiF4FeSdUFPiFAruTATGpA84zgQW38JKI6uXNBShjrZEzeJhbyxg494aJ7KB00d5yCeO6s';
+  // Online payment gateway status (provider chosen on the server)
+  bool _isGatewayConfigured = true;
+  bool _isGatewayLive = false;
 
   @override
   void initState() {
     super.initState();
-    _loadStripeConfig();
+    _loadPaymentConfig();
+    _recoverPendingPayment();
   }
 
-  Future<void> _loadStripeConfig() async {
+  static const _pendingPaymentKey = 'n8_pending_payment_order';
+
+  Future<void> _savePendingPayment(String orderNumber) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_pendingPaymentKey, orderNumber);
+  }
+
+  Future<void> _clearPendingPayment() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_pendingPaymentKey);
+  }
+
+  /// If the app was closed while the customer was on the payment page,
+  /// ask the server (which asks the gateway) whether that order got paid.
+  Future<void> _recoverPendingPayment() async {
+    final prefs = await SharedPreferences.getInstance();
+    final orderNumber = prefs.getString(_pendingPaymentKey);
+    if (orderNumber == null || orderNumber.isEmpty) return;
     try {
-      final res = await ApiClient.instance.get('/stripe/config');
+      final res = await ApiClient.instance.post('/payments/verify', data: {'order_number': orderNumber});
+      final status = res.data?['payment_status']?.toString();
+      if (res.data?['is_paid'] == true) {
+        await _clearPendingPayment();
+        if (!mounted) return;
+        ref.read(cartProvider.notifier).clearCart();
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(
+            builder: (_) => OrderTrackingScreen(orderNumber: orderNumber, initialMinutes: 10, initialSeconds: 0),
+          ),
+          (route) => route.isFirst,
+        );
+      } else if (status == 'pending') {
+        if (mounted) _showAwaitingPaymentDialog(orderNumber);
+      } else {
+        await _clearPendingPayment();
+      }
+    } catch (_) {
+      // Offline: keep the marker and try again next time.
+    }
+  }
+
+  Future<void> _loadPaymentConfig() async {
+    try {
+      final res = await ApiClient.instance.get('/payments/config');
       if (res.data != null && res.data['success'] == true && mounted) {
         setState(() {
-          _isStripeConfigured = res.data['is_configured'] ?? false;
-          _isStripeLive = res.data['is_live'] ?? false;
-          _publishableKey = res.data['publishable_key'] ?? '';
+          _isGatewayConfigured = res.data['is_configured'] ?? false;
+          _isGatewayLive = res.data['is_live'] ?? false;
         });
       }
     } catch (_) {
@@ -62,10 +108,14 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
     if (_isProcessing) return;
     final auth = ref.read(authProvider);
     if (!auth.isAuthenticated) {
-      Navigator.push(
+      // Guest: verify the mobile number by OTP, then carry on with the same order.
+      final verified = await Navigator.push<bool>(
         context,
-        MaterialPageRoute(builder: (_) => const PhoneAuthScreen()),
+        MaterialPageRoute(builder: (_) => const PhoneAuthScreen(forCheckout: true)),
       );
+      if (verified == true && mounted) {
+        await _handlePayment();
+      }
       return;
     }
 
@@ -78,13 +128,13 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
       return;
     }
 
-    // A. Online Payment via Stripe Hosted Checkout (Apple Pay, Google Pay, Mada, Cards)
-    if (_selectedType == PaymentType.stripe) {
+    // A. Online Payment via hosted checkout (Apple Pay, Google Pay, Mada, Cards)
+    if (_selectedType == PaymentType.online) {
       setState(() {
         _isProcessing = true;
         _processingMessage = isArabic
-            ? 'جاري تجهيز بوابة Stripe الآمنة...'
-            : 'Connecting to Stripe Checkout...';
+            ? 'جاري تجهيز بوابة الدفع الآمنة...'
+            : 'Connecting to secure checkout...';
       });
 
       try {
@@ -100,37 +150,41 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
           'order_type': session.orderType,
           'items': itemsPayload,
           'table_id': session.tableId,
-          'branch_id': session.branchId ?? 1,
-          'payment_method': 'stripe',
+          if (session.branchId != null) 'branch_id': session.branchId,
+          if (widget.couponCode != null) 'coupon_code': widget.couponCode,
+          'redeem_loyalty': widget.redeemLoyalty,
         };
 
         if (session.orderType == 'car' && session.vehicleDetails != null) {
           payload['vehicle_details'] = session.vehicleDetails!;
         }
 
-        final res = await ApiClient.instance.post('/stripe/create-checkout-session', data: payload);
+        final res = await ApiClient.instance.post('/payments/checkout', data: payload);
 
         if (res.data != null && res.data['success'] == true) {
           final checkoutUrl = res.data['checkout_url'] as String;
           final orderNumber = res.data['order_number'] as String;
 
-          // Open Stripe Checkout in external browser / app
+          // Remember it so we can recover if the app is closed during checkout.
+          await _savePendingPayment(orderNumber);
+
+          // Open the hosted checkout page in the external browser
           final uri = Uri.parse(checkoutUrl);
           await launchUrl(uri, mode: LaunchMode.externalApplication);
 
           if (mounted) {
             setState(() => _isProcessing = false);
             // DO NOT clear cart and DO NOT start order yet!
-            _showAwaitingStripePaymentDialog(orderNumber);
+            _showAwaitingPaymentDialog(orderNumber);
           }
           return;
         } else {
-          throw Exception(res.data?['message'] ?? (isArabic ? 'فشل إنشاء جلسة الدفع في Stripe' : 'Failed to create Stripe session'));
+          throw Exception(res.data?['message'] ?? (isArabic ? 'فشل إنشاء جلسة الدفع' : 'Failed to create payment session'));
         }
       } catch (e) {
         if (mounted) {
           setState(() => _isProcessing = false);
-          String msg = isArabic ? 'تعذر إتمام الدفع عبر بوابة Stripe، يرجى المحاولة مرة أخرى' : 'Could not complete Stripe payment, please try again';
+          String msg = isArabic ? 'تعذر إتمام الدفع الإلكتروني، يرجى المحاولة مرة أخرى' : 'Could not complete online payment, please try again';
           if (e is DioException) {
             final serverMsg = e.response?.data?['message']?.toString();
             if (serverMsg != null && serverMsg.isNotEmpty) {
@@ -177,7 +231,9 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
         'items': itemsPayload,
         'payment_method': _selectedType == PaymentType.n8Wallet ? 'wallet' : 'cash',
         'table_id': session.tableId,
-        'branch_id': session.branchId ?? 1,
+        if (session.branchId != null) 'branch_id': session.branchId,
+        if (widget.couponCode != null) 'coupon_code': widget.couponCode,
+        'redeem_loyalty': widget.redeemLoyalty,
       };
 
       if (session.orderType == 'car' && session.vehicleDetails != null) {
@@ -237,7 +293,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
     }
   }
 
-  void _showAwaitingStripePaymentDialog(String orderNumber) {
+  void _showAwaitingPaymentDialog(String orderNumber) {
     final isArabic = ref.read(localeProvider).languageCode == 'ar';
     Timer? pollTimer;
     bool isChecking = false;
@@ -253,11 +309,28 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
             // Start automatic polling every 3 seconds
             pollTimer ??= Timer.periodic(const Duration(seconds: 3), (t) async {
               try {
-                final checkRes = await ApiClient.instance.post('/stripe/verify-payment', data: {
+                final checkRes = await ApiClient.instance.post('/payments/verify', data: {
                   'order_number': orderNumber,
                 });
+                  final payStatus = checkRes.data?['payment_status']?.toString();
+                  if (checkRes.data != null && checkRes.data['is_paid'] != true &&
+                      (payStatus == 'failed' || payStatus == 'cancelled' || payStatus == 'expired')) {
+                    // Payment did not go through: close the sheet so the customer can retry.
+                    t.cancel();
+                    await _clearPendingPayment();
+                    if (mounted) {
+                      try {
+                        Navigator.of(modalCtx, rootNavigator: true).pop();
+                      } catch (_) {}
+                      _showErrorSnackBar(payStatus == 'cancelled'
+                          ? (isArabic ? 'تم إلغاء عملية الدفع، يمكنك المحاولة مجدداً' : 'Payment was cancelled, you can try again')
+                          : (isArabic ? 'لم تتم عملية الدفع، يرجى المحاولة مرة أخرى' : 'Payment was not completed, please try again'));
+                    }
+                    return;
+                  }
                   if (checkRes.data != null && checkRes.data['is_paid'] == true) {
                     t.cancel();
+                    await _clearPendingPayment();
                     if (mounted) {
                       try {
                         Navigator.of(modalCtx, rootNavigator: true).pop();
@@ -313,7 +386,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    isArabic ? 'بانتظار إتمام الدفع في Stripe' : 'Awaiting Stripe Payment',
+                    isArabic ? 'بانتظار إتمام الدفع' : 'Awaiting Payment',
                     style: GoogleFonts.tajawal(
                       fontSize: 18,
                       fontWeight: FontWeight.w800,
@@ -323,8 +396,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                   const SizedBox(height: 8),
                   Text(
                     isArabic
-                        ? 'يرجى إتمام عملية الدفع في صفحة Stripe المفتوحة. لن يبدأ تحضير طلبك إلا بعد نجاح الدفع.'
-                        : 'Please complete your payment on the opened Stripe page. Your order will start preparing once payment is confirmed.',
+                        ? 'يرجى إتمام عملية الدفع في صفحة الدفع المفتوحة. لن يبدأ تحضير طلبك إلا بعد نجاح الدفع.'
+                        : 'Please complete your payment on the opened payment page. Your order will start preparing once payment is confirmed.',
                     textAlign: TextAlign.center,
                     style: GoogleFonts.tajawal(
                       fontSize: 13,
@@ -380,7 +453,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                               : () async {
                                   setModalState(() => isChecking = true);
                                   try {
-                                    final res = await ApiClient.instance.post('/stripe/verify-payment', data: {
+                                    final res = await ApiClient.instance.post('/payments/verify', data: {
                                       'order_number': orderNumber,
                                     });
                                     if (res.data != null && res.data['is_paid'] == true) {
@@ -409,7 +482,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                                         SnackBar(
                                           content: Text(
                                             isArabic
-                                                ? 'لم يتم تأكيد الدفع بعد. يرجى إكمال الدفع في صفحة Stripe أولاً.'
+                                                ? 'لم يتم تأكيد الدفع بعد. يرجى إكمال الدفع في صفحة الدفع أولاً.'
                                                 : 'Payment not yet confirmed. Please complete it first.',
                                             style: GoogleFonts.tajawal(),
                                           ),
@@ -601,10 +674,10 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                       ),
                       const SizedBox(height: 12),
 
-                      // 1. Stripe Hosted Checkout (Apple Pay, Google Pay, Mada, Cards)
+                      // 1. Hosted Checkout (Apple Pay, Google Pay, Mada, Cards)
                       _buildMethodTile(
-                        type: PaymentType.stripe,
-                        title: isArabic ? 'الدفع الإلكتروني (Stripe)' : 'Online Payment (Stripe)',
+                        type: PaymentType.online,
+                        title: isArabic ? 'الدفع الإلكتروني' : 'Online Payment',
                         subtitle: isArabic
                             ? 'Apple Pay، Google Pay، مدى، فيزا، ماستركارد'
                             : 'Apple Pay, Google Pay, Mada, Visa, Mastercard',
@@ -615,7 +688,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            _isStripeConfigured ? (_isStripeLive ? 'LIVE' : 'TEST') : 'READY',
+                            _isGatewayConfigured ? (_isGatewayLive ? 'LIVE' : 'TEST') : 'READY',
                             style: const TextStyle(
                               fontSize: 9,
                               fontWeight: FontWeight.w800,
@@ -638,8 +711,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                         ),
                       ),
 
-                      // Stripe Hosted Checkout Info Banner
-                      if (_selectedType == PaymentType.stripe) ...[
+                      // Hosted Checkout Info Banner
+                      if (_selectedType == PaymentType.online) ...[
                         const SizedBox(height: 12),
                         Container(
                           padding: const EdgeInsets.all(16),
@@ -664,7 +737,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                                   const SizedBox(width: 10),
                                   Expanded(
                                     child: Text(
-                                      isArabic ? 'بوابة Stripe الرسمية والمشفرة' : 'Official Encrypted Stripe Gateway',
+                                      isArabic ? 'بوابة دفع رسمية ومشفرة' : 'Official Encrypted Payment Gateway',
                                       style: GoogleFonts.tajawal(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w800,
@@ -698,8 +771,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                               const SizedBox(height: 10),
                               Text(
                                 isArabic
-                                    ? 'سيتم نقلك فوراً وبأمان إلى صفحة Stripe لإتمام الدفع بـ Apple Pay أو Google Pay أو البطاقات البنكية (مدى، فيزا، ماستركارد). ولن يبدأ تحضير الطلب إلا بعد نجاح الدفع.'
-                                    : 'You will be redirected securely to Stripe to pay via Apple Pay, Google Pay, or cards. Your order will start preparing only after payment is confirmed.',
+                                    ? 'سيتم نقلك فوراً وبأمان إلى صفحة الدفع الآمنة لإتمام الدفع بـ Apple Pay أو Google Pay أو البطاقات البنكية (مدى، فيزا، ماستركارد). ولن يبدأ تحضير الطلب إلا بعد نجاح الدفع.'
+                                    : 'You will be redirected securely to the payment page to pay via Apple Pay, Google Pay, or cards. Your order will start preparing only after payment is confirmed.',
                                 style: GoogleFonts.tajawal(
                                   fontSize: 12.5,
                                   height: 1.45,
@@ -790,8 +863,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                                   const SizedBox(width: 8),
                                   Text(
                                     isArabic
-                                        ? 'الدفع الإلكتروني عبر Stripe (${widget.totalAmount.toInt()} AED)'
-                                        : 'Pay Securely with Stripe (${widget.totalAmount.toInt()} AED)',
+                                        ? 'ادفع الآن (${widget.totalAmount.toInt()} AED)'
+                                        : 'Pay Securely (${widget.totalAmount.toInt()} AED)',
                                     style: GoogleFonts.tajawal(
                                       fontSize: 15,
                                       fontWeight: FontWeight.w800,
@@ -809,7 +882,7 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                         const Icon(Icons.verified_user_outlined, size: 14, color: AppColors.secondaryText),
                         const SizedBox(width: 4),
                         Text(
-                          isArabic ? 'مدعوم بواسطة بوابة Stripe الآمنة وبتشفير 256-Bit SSL' : 'Powered by Stripe 256-Bit SSL Encrypted Gateway',
+                          isArabic ? 'مدعوم ببوابة دفع آمنة وبتشفير 256-Bit SSL' : 'Secured by 256-Bit SSL Encrypted Gateway',
                           style: GoogleFonts.dmSans(fontSize: 11, color: AppColors.secondaryText),
                         ),
                       ],

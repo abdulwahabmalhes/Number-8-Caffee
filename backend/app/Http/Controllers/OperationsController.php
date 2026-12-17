@@ -98,9 +98,10 @@ class OperationsController extends Controller
     public function publicReceipt($orderNumber)
     {
         $order = Order::with(['items.product', 'items.options.option', 'table', 'vehicle', 'branch'])
-            ->where('order_number', $orderNumber)
-            ->orWhere('id', $orderNumber)
-            ->firstOrFail();
+            // "#" cannot travel in a URL path, so links carry the number without it
+            ->whereIn('order_number', [$orderNumber, '#' . ltrim($orderNumber, '#')])
+            ->where('status', '!=', 'payment_pending')
+            ->firstOrFail(); // link is signed (see routes/web.php); no lookup by sequential id
         return view('operations.receipt', compact('order'));
     }
 

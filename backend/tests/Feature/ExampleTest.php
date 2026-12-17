@@ -14,6 +14,7 @@ class ExampleTest extends TestCase
     {
         $response = $this->get('/');
 
-        $response->assertStatus(200);
+        // "/" sends staff to the operations hub
+        $response->assertRedirect('/operations');
     }
 }

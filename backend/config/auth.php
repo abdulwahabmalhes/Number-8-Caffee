@@ -4,6 +4,13 @@ use App\Models\User;
 
 return [
 
+    // Server-generated SMS OTP (no SMS provider wired). Off: customers use Firebase phone OTP.
+    'server_otp_enabled' => (bool) env('SERVER_OTP_ENABLED', false),
+
+    // Comma-separated staff emails that always get manager access.
+    'admin_emails' => array_values(array_filter(array_map(fn ($e) => strtolower(trim($e)), explode(',', (string) env('ADMIN_EMAILS', ''))))),
+
+
     /*
     |--------------------------------------------------------------------------
     | Authentication Defaults

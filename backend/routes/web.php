@@ -20,12 +20,12 @@ Route::get('/support', function () {
 })->name('support');
 
 // Public Tax Invoice / Receipt (No Login Required)
-Route::get('/receipt/{order_number}', [OperationsController::class, 'publicReceipt'])->name('public.receipt');
-Route::get('/invoice/{order_number}', [OperationsController::class, 'publicReceipt'])->name('public.invoice');
+Route::get('/receipt/{order_number}', [OperationsController::class, 'publicReceipt'])->middleware('signed')->name('public.receipt');
+Route::get('/invoice/{order_number}', [OperationsController::class, 'publicReceipt'])->middleware('signed')->name('public.invoice');
 
 // Auth Routes
 Route::get('/login', [AuthController::class, 'showLoginForm'])->name('login');
-Route::post('/login', [AuthController::class, 'login'])->name('login.post');
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1')->name('login.post');
 Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
 
 // Operations Hub (Cashier, Barista, Car Delivery Dispatch)
@@ -66,8 +66,6 @@ Route::prefix('manager')->middleware(['auth', AdminOnlyMiddleware::class])->grou
     // Table QR Management & Printouts
     Route::post('/tables', [ManagerController::class, 'storeTable']);
     Route::post('/tables/{id}/delete', [ManagerController::class, 'deleteTable']);
-    Route::post('/tables/{id}/generate-qr', [ManagerController::class, 'generateQr']);
-    Route::get('/tables/{id}/print', [ManagerController::class, 'printTable']);
 
     // Offers & Coupons Management
     Route::post('/offers', [ManagerController::class, 'storeOffer']);

@@ -6,6 +6,8 @@ import '../core/theme.dart';
 import '../core/api_client.dart';
 import '../providers/locale_provider.dart';
 import '../providers/cart_provider.dart';
+import '../providers/session_provider.dart';
+import '../providers/auth_provider.dart';
 import 'payment_screen.dart';
 
 class CartScreen extends ConsumerStatefulWidget {
@@ -24,9 +26,24 @@ class _CartScreenState extends ConsumerState<CartScreen> {
   String? _couponMessage;
   bool _isCouponSuccess = false;
 
+  // Loyalty free cup (computed on the server; the app only asks to redeem it)
+  int _loyaltyRewards = 0;
+  bool _redeemLoyalty = false;
+
+  Future<void> _loadLoyalty() async {
+    if (!ref.read(authProvider).isAuthenticated) return;
+    try {
+      final res = await ApiClient.instance.get('/loyalty/status');
+      if (mounted && res.data?['success'] == true) {
+        setState(() => _loyaltyRewards = (res.data['rewards_available'] as num?)?.toInt() ?? 0);
+      }
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadLoyalty());
     if (widget.initialCoupon != null && widget.initialCoupon!.isNotEmpty) {
       _couponController.text = widget.initialCoupon!;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -81,45 +98,6 @@ class _CartScreenState extends ConsumerState<CartScreen> {
 
   void _handleCouponError(String code, double subtotal, String defaultMsg) {
     String errMsg = defaultMsg;
-    final upper = code.toUpperCase();
-    if (upper == 'N8OFF20') {
-      final d = (subtotal * 0.20);
-      setState(() {
-        _appliedCouponCode = 'N8OFF20';
-        _discountAmount = d;
-        _couponMessage = 'تم تطبيق خصم 20%';
-        _isCouponSuccess = true;
-        _isValidatingCoupon = false;
-      });
-      return;
-    } else if (upper == 'CAR15') {
-      if (subtotal >= 40) {
-        setState(() {
-          _appliedCouponCode = 'CAR15';
-          _discountAmount = 15.0;
-          _couponMessage = 'تم تطبيق خصم 15 درهم';
-          _isCouponSuccess = true;
-          _isValidatingCoupon = false;
-        });
-        return;
-      } else {
-        errMsg = 'الحد الأدنى لتطبيق كوبون CAR15 هو 40 درهم';
-      }
-    } else if (upper == 'SWEET10') {
-      if (subtotal >= 30) {
-        setState(() {
-          _appliedCouponCode = 'SWEET10';
-          _discountAmount = 10.0;
-          _couponMessage = 'تم تطبيق خصم 10 دراهم';
-          _isCouponSuccess = true;
-          _isValidatingCoupon = false;
-        });
-        return;
-      } else {
-        errMsg = 'الحد الأدنى لتطبيق كوبون SWEET10 هو 30 درهم';
-      }
-    }
-
     setState(() {
       _couponMessage = errMsg;
       _isCouponSuccess = false;
@@ -141,8 +119,12 @@ class _CartScreenState extends ConsumerState<CartScreen> {
     final isArabic = ref.watch(localeProvider).languageCode == 'ar';
     final cartItems = ref.watch(cartProvider);
     final subtotal = ref.watch(cartProvider.notifier).totalAmount;
-    final double serviceFee = cartItems.isNotEmpty ? 2.0 : 0.0;
-    final double total = (subtotal - _discountAmount + serviceFee).clamp(0.0, double.infinity);
+    // Same rule as the server: the 2 AED service fee applies to table orders only.
+    final double serviceFee = (cartItems.isNotEmpty && ref.watch(sessionProvider).orderType == 'table') ? 2.0 : 0.0;
+    final double loyaltyDiscount = (_redeemLoyalty && cartItems.isNotEmpty)
+        ? cartItems.map((i) => i.price).reduce((a, b) => a < b ? a : b)
+        : 0.0;
+    final double total = (subtotal - _discountAmount - loyaltyDiscount + serviceFee).clamp(0.0, double.infinity);
 
     return Directionality(
       textDirection: isArabic ? TextDirection.rtl : TextDirection.ltr,
@@ -422,6 +404,22 @@ class _CartScreenState extends ConsumerState<CartScreen> {
                               isDiscount: true,
                             ),
                           ],
+                          if (_loyaltyRewards > 0) ...[
+                            const SizedBox(height: 6),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              dense: true,
+                              activeColor: AppColors.goldAccent,
+                              value: _redeemLoyalty,
+                              onChanged: (v) => setState(() => _redeemLoyalty = v),
+                              title: Text(isArabic ? 'استخدم كوبك المجاني ☕' : 'Use your free cup ☕'),
+                            ),
+                            if (loyaltyDiscount > 0)
+                              _buildSummaryRow(
+                                title: isArabic ? 'خصم الولاء' : 'Loyalty reward',
+                                amount: '-${loyaltyDiscount.toStringAsFixed(2)} AED',
+                              ),
+                          ],
                           const SizedBox(height: 6),
                           _buildSummaryRow(
                             title: isArabic ? 'رسوم الخدمة' : 'Service Fee',
@@ -443,7 +441,11 @@ class _CartScreenState extends ConsumerState<CartScreen> {
                               Navigator.push(
                                 context,
                                 MaterialPageRoute(
-                                  builder: (_) => PaymentScreen(totalAmount: total),
+                                  builder: (_) => PaymentScreen(
+                                    totalAmount: total,
+                                    couponCode: _appliedCouponCode,
+                                    redeemLoyalty: _redeemLoyalty,
+                                  ),
                                 ),
                               );
                             },

@@ -3,248 +3,233 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Str;
-use Illuminate\Support\Facades\DB;
+use App\Models\Option;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\OrderItemOption;
-use App\Models\Option;
+use App\Models\PaymentWebhookEvent;
 use App\Models\Product;
 use App\Models\Vehicle;
+use App\Services\Payments\MockGateway;
+use App\Services\Payments\NomodWebhookVerifier;
+use App\Services\Payments\OrderPaymentService;
+use App\Services\Payments\PaymentException;
+use App\Services\Payments\PaymentManager;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class PaymentController extends Controller
 {
+    public function __construct(
+        private PaymentManager $payments,
+        private OrderPaymentService $orderPayments,
+    ) {}
+
     /**
-     * Create Stripe Hosted Checkout Session
-     * Redirects customer directly to Stripe where Google Pay, Apple Pay & Cards are supported natively.
+     * Create a hosted checkout with the active provider (PAYMENT_PROVIDER).
+     * Same request/response contract the app already uses with Stripe:
+     * { success, checkout_url, session_id, order_number }.
+     * Pricing logic is unchanged from the Stripe version.
      */
     public function createCheckoutSession(Request $request)
     {
         $request->validate([
-            'session_id' => 'required|string',
-            'items' => 'required|array|min:1',
+            'session_id' => 'required|string|max:120',
+            'items' => 'required|array|min:1|max:50',
             'items.*.product_id' => 'required|exists:products,id',
-            'items.*.quantity' => 'required|integer|min:1',
+            'items.*.quantity' => 'required|integer|min:1|max:50',
+            'items.*.options' => 'nullable|array',
+            'items.*.special_instructions' => 'nullable|string|max:255',
             'table_id' => 'nullable|integer',
             'branch_id' => 'nullable|integer',
-            'order_type' => 'nullable|string',
+            'order_type' => 'nullable|string|in:table,car,pickup,delivery,takeaway',
             'vehicle_details' => 'nullable|array',
+            'coupon_code' => 'nullable|string|max:50',
+            'redeem_loyalty' => 'nullable|boolean',
         ]);
 
-        $stripeSecret = env('STRIPE_SECRET') ?: config('services.stripe.secret');
-        if (!$stripeSecret || str_starts_with($stripeSecret, 'sk_test_YOUR') || $stripeSecret === 'sk_test_placeholder_key') {
+        $gateway = $this->payments->active();
+        if (!$gateway->isConfigured()) {
             return response()->json([
                 'success' => false,
-                'message' => 'Stripe is not configured on the server',
+                'message' => 'Online payment is not configured on the server',
             ], 400);
         }
 
-        try {
-            return DB::transaction(function () use ($request, $stripeSecret) {
-            $totalAmount = 0;
-            $lineItems = [];
+        $user = $request->user();
 
-            foreach ($request->items as $item) {
-                $product = Product::find($item['product_id']);
-                $optionsCost = 0;
-                $optionNames = [];
-                if (!empty($item['options']) && is_array($item['options'])) {
-                    foreach ($item['options'] as $optId) {
-                        $opt = Option::find($optId);
+        // Duplicate-payment guard: a double tap / retry with the same cart
+        // reuses the still-open checkout instead of creating a second order.
+        $reuse = Order::where('customer_id', $user?->id)
+            ->where('session_id', $request->session_id)
+            ->where('status', 'payment_pending')
+            ->where('payment_status', 'pending')
+            ->where('payment_provider', $gateway->name())
+            ->whereNotNull('payment_checkout_url')
+            ->where('created_at', '>=', now()->subMinutes(10))
+            ->latest('id')->first();
+
+        try {
+            return DB::transaction(function () use ($request, $gateway, $user, $reuse) {
+                $totalAmount = 0;
+                $lines = [];
+                $prepared = [];
+                $unitPrices = [];
+
+                foreach ($request->items as $item) {
+                    $product = Product::find($item['product_id']);
+                    $optionsCost = 0;
+                    $optionModels = [];
+                    $optionNames = [];
+                    foreach ((array) ($item['options'] ?? []) as $optId) {
+                        $optId = is_array($optId) ? ($optId['id'] ?? null) : $optId;
+                        $opt = $optId ? Option::find($optId) : null;
                         if ($opt) {
-                            $optionsCost += (float)$opt->additional_price;
+                            $optionsCost += (float) $opt->additional_price;
+                            $optionModels[] = $opt;
                             $optionNames[] = $opt->name_en ?: $opt->name_ar;
                         }
                     }
-                }
-                $unitPrice = (float)$product->price + $optionsCost;
-                $sub = $unitPrice * (int)$item['quantity'];
-                $totalAmount += $sub;
-
-                $desc = 'NUMBER EIGHT SPECIALTY COFFEE';
-                if (!empty($optionNames)) {
-                    $desc .= ' (' . implode(', ', $optionNames) . ')';
-                }
-
-                $lineItems[] = [
-                    'price_data' => [
-                        'currency' => 'aed',
-                        'product_data' => [
-                            'name' => $product->name_ar ?? $product->name_en,
-                            'description' => $desc,
-                        ],
-                        'unit_amount' => (int) round($unitPrice * 100),
-                    ],
-                    'quantity' => (int) $item['quantity'],
-                ];
-            }
-
-            $serviceFee = ($request->order_type === 'table') ? 2.0 : 0.0;
-            if ($serviceFee > 0) {
-                $lineItems[] = [
-                    'price_data' => [
-                        'currency' => 'aed',
-                        'product_data' => [
-                            'name' => 'رسوم خدمة الطاولة',
-                            'description' => 'Table Service Fee',
-                        ],
-                        'unit_amount' => (int) round($serviceFee * 100),
-                    ],
-                    'quantity' => 1,
-                ];
-                $totalAmount += $serviceFee;
-            }
-
-            $vehicleId = null;
-            if ($request->order_type === 'car' && $request->has('vehicle_details') && is_array($request->vehicle_details)) {
-                try {
-                    $vDetails = $request->vehicle_details;
-                    $plateNumber = trim($vDetails['plate_number'] ?? '');
-                    if (!empty($plateNumber)) {
-                        $vehicle = Vehicle::firstOrCreate(
-                            ['plate_number' => $plateNumber],
-                            [
-                                'plate_emirate' => $vDetails['plate_emirate'] ?? null,
-                                'vehicle_type' => $vDetails['vehicle_type'] ?? null,
-                                'vehicle_model' => $vDetails['vehicle_model'] ?? null,
-                                'vehicle_color' => $vDetails['vehicle_color'] ?? null,
-                            ]
-                        );
-                        $vehicleId = $vehicle->id;
+                    $unitPrice = (float) $product->price + $optionsCost;
+                    $totalAmount += $unitPrice * (int) $item['quantity'];
+                    for ($u = 0; $u < (int) $item['quantity']; $u++) {
+                        $unitPrices[] = $unitPrice;
                     }
-                } catch (\Throwable $e) {
-                    \Log::warning('PaymentController: Vehicle record error: ' . $e->getMessage());
+
+                    $name = $product->name_ar ?? $product->name_en;
+                    if ($optionNames) {
+                        $name .= ' (' . implode(', ', $optionNames) . ')';
+                    }
+                    $lines[] = ['name' => $name, 'quantity' => (int) $item['quantity'], 'unit_amount' => $unitPrice];
+                    $prepared[] = compact('product', 'unitPrice', 'optionModels', 'item');
                 }
-            }
 
-            $firstBranch = \App\Models\Branch::first();
-            $branchId = ($request->filled('branch_id') && \App\Models\Branch::where('id', $request->branch_id)->exists())
-                ? $request->branch_id
-                : ($firstBranch ? $firstBranch->id : null);
+                $itemsSubtotal = round($totalAmount, 2);
+                $discounts = app(\App\Services\Orders\OrderDiscounts::class)->calculate(
+                    $user instanceof \App\Models\Customer ? $user : null,
+                    $itemsSubtotal, $unitPrices, $request->coupon_code, $request->boolean('redeem_loyalty')
+                );
 
-            $firstTable = \App\Models\Table::first();
-            $tableId = null;
-            if ($request->order_type === 'table') {
-                if ($request->filled('table_id') && \App\Models\Table::where('id', $request->table_id)->exists()) {
-                    $tableId = $request->table_id;
-                } else {
-                    $tableId = $firstTable ? $firstTable->id : null;
+                $serviceFee = ($request->order_type === 'table') ? 2.0 : 0.0;
+                if ($serviceFee > 0) {
+                    $lines[] = ['name' => 'رسوم خدمة الطاولة / Table Service Fee', 'quantity' => 1, 'unit_amount' => $serviceFee];
                 }
-            }
+                $totalAmount = round($itemsSubtotal - $discounts['total'] + $serviceFee, 2);
 
-            $user = $request->user();
-            $orderNumber = '#NE' . rand(1000, 9999);
+                if ($reuse && abs((float) $reuse->grand_total - $totalAmount) < 0.01) {
+                    return response()->json([
+                        'success' => true,
+                        'checkout_url' => $reuse->payment_checkout_url,
+                        'session_id' => $reuse->payment_reference,
+                        'order_number' => $reuse->order_number,
+                        'provider' => $reuse->payment_provider,
+                    ]);
+                }
 
-            $order = Order::create([
-                'branch_id' => $branchId,
-                'table_id' => $tableId,
-                'vehicle_id' => $vehicleId,
-                'customer_id' => $user ? $user->id : null,
-                'order_type' => $request->order_type ?? 'table',
-                'order_number' => $orderNumber,
-                'status' => 'payment_pending', // NOT started yet! Barista won't see it until Stripe payment succeeds
-                'payment_method' => 'stripe',
-                'payment_status' => 'pending',
-                'grand_total' => $totalAmount,
-                'subtotal' => $totalAmount - $serviceFee,
-                'tax_amount' => 0,
-                'session_id' => $request->session_id,
-            ]);
-
-            foreach ($request->items as $item) {
-                $product = Product::find($item['product_id']);
-                $optionsCost = 0;
-                if (!empty($item['options']) && is_array($item['options'])) {
-                    foreach ($item['options'] as $optId) {
-                        $opt = Option::find($optId);
-                        if ($opt) {
-                            $optionsCost += (float)$opt->additional_price;
+                $vehicleId = null;
+                if ($request->order_type === 'car' && is_array($request->vehicle_details)) {
+                    try {
+                        $v = $request->vehicle_details;
+                        $plate = trim($v['plate_number'] ?? '');
+                        if ($plate !== '') {
+                            $vehicleId = Vehicle::firstOrCreate(['plate_number' => $plate], [
+                                'plate_emirate' => $v['plate_emirate'] ?? null,
+                                'vehicle_type' => $v['vehicle_type'] ?? null,
+                                'vehicle_model' => $v['vehicle_model'] ?? null,
+                                'vehicle_color' => $v['vehicle_color'] ?? null,
+                            ])->id;
                         }
+                    } catch (\Throwable $e) {
+                        Log::warning('PaymentController: Vehicle record error: ' . $e->getMessage());
                     }
                 }
-                $unitPrice = (float)$product->price + $optionsCost;
 
-                $orderItem = OrderItem::create([
-                    'order_id' => $order->id,
-                    'product_id' => $product->id,
-                    'quantity' => $item['quantity'],
-                    'unit_price' => $unitPrice,
-                    'total_price' => $unitPrice * $item['quantity'],
-                    'special_instructions' => $item['special_instructions'] ?? null,
+                $firstBranch = \App\Models\Branch::first();
+                $branchId = ($request->filled('branch_id') && \App\Models\Branch::where('id', $request->branch_id)->exists())
+                    ? $request->branch_id
+                    : ($firstBranch?->id);
+
+                $tableId = null;
+                if ($request->order_type === 'table') {
+                    $tableId = ($request->filled('table_id') && \App\Models\Table::where('id', $request->table_id)->exists())
+                        ? $request->table_id
+                        : \App\Models\Table::first()?->id;
+                }
+
+                $order = Order::create([
+                    'branch_id' => $branchId,
+                    'table_id' => $tableId,
+                    'vehicle_id' => $vehicleId,
+                    'customer_id' => $user?->id,
+                    'order_type' => $request->order_type ?? 'table',
+                    'order_number' => Order::newNumber(),
+                    'status' => 'payment_pending', // hidden from barista until payment is verified
+                    'payment_method' => $gateway->name(),
+                    'payment_provider' => $gateway->name(),
+                    'payment_status' => 'pending',
+                    'payment_currency' => strtoupper(config('payments.currency', 'AED')),
+                    'grand_total' => $totalAmount,
+                    'subtotal' => $itemsSubtotal,
+                    'discount_amount' => $discounts['total'],
+                    'coupon_code' => $discounts['coupon_code'],
+                    'loyalty_discount' => $discounts['loyalty_discount'],
+                    'tax_amount' => 0,
+                    'session_id' => $request->session_id,
                 ]);
 
-                if (!empty($item['options']) && is_array($item['options'])) {
-                    foreach ($item['options'] as $optId) {
-                        $opt = Option::find($optId);
-                        if ($opt) {
-                            OrderItemOption::create([
-                                'order_item_id' => $orderItem->id,
-                                'option_id' => $opt->id,
-                                'price' => $opt->additional_price,
-                            ]);
-                        }
+                foreach ($prepared as $p) {
+                    $orderItem = OrderItem::create([
+                        'order_id' => $order->id,
+                        'product_id' => $p['product']->id,
+                        'quantity' => $p['item']['quantity'],
+                        'unit_price' => $p['unitPrice'],
+                        'total_price' => $p['unitPrice'] * $p['item']['quantity'],
+                        'special_instructions' => $p['item']['special_instructions'] ?? null,
+                    ]);
+                    foreach ($p['optionModels'] as $opt) {
+                        OrderItemOption::create([
+                            'order_item_id' => $orderItem->id,
+                            'option_id' => $opt->id,
+                            'price' => $opt->additional_price,
+                        ]);
                     }
                 }
-            }
 
-            $host = $request->getHttpHost();
-            $scheme = $request->getScheme();
-            $baseUrl = "{$scheme}://{$host}";
+                $session = $gateway->createCheckout($order, $lines, [
+                    'success' => $this->returnUrl($order, 'success'),
+                    'failure' => $this->returnUrl($order, 'failure'),
+                    'cancelled' => $this->returnUrl($order, 'cancelled'),
+                ]);
 
-            $encodedOrderNumber = urlencode($orderNumber);
-            $successUrl = "{$baseUrl}/api/v1/stripe/checkout-return?status=success&order_number={$encodedOrderNumber}&session_id={CHECKOUT_SESSION_ID}";
-            $cancelUrl = "{$baseUrl}/api/v1/stripe/checkout-return?status=cancel&order_number={$encodedOrderNumber}";
-
-            $params = [
-                'mode' => 'payment',
-                'success_url' => $successUrl,
-                'cancel_url' => $cancelUrl,
-                'client_reference_id' => $orderNumber,
-                'metadata' => [
-                    'order_id' => $order->id,
-                    'order_number' => $orderNumber,
-                    'customer_id' => $user ? $user->id : 'guest',
-                ],
-            ];
-
-            if ($user && !empty($user->email)) {
-                $params['customer_email'] = $user->email;
-            }
-
-            foreach ($lineItems as $idx => $line) {
-                $params["line_items[{$idx}][price_data][currency]"] = $line['price_data']['currency'];
-                $params["line_items[{$idx}][price_data][product_data][name]"] = $line['price_data']['product_data']['name'];
-                $params["line_items[{$idx}][price_data][unit_amount]"] = $line['price_data']['unit_amount'];
-                $params["line_items[{$idx}][quantity]"] = $line['quantity'];
-            }
-
-            $response = Http::asForm()
-                ->withToken($stripeSecret)
-                ->post('https://api.stripe.com/v1/checkout/sessions', $params);
-
-            if ($response->successful()) {
-                $sessionData = $response->json();
                 $order->update([
-                    'notes' => 'Stripe Session: ' . ($sessionData['id'] ?? ''),
+                    'payment_reference' => $session->id,
+                    'payment_checkout_url' => $session->url,
                 ]);
 
                 return response()->json([
                     'success' => true,
-                    'checkout_url' => $sessionData['url'],
-                    'session_id' => $sessionData['id'],
-                    'order_number' => $orderNumber,
+                    'checkout_url' => $session->url,
+                    'session_id' => $session->id,
+                    'order_number' => $order->order_number,
+                    'provider' => $gateway->name(),
                 ]);
-            } else {
-                return response()->json([
-                    'success' => false,
-                    'message' => $response->json()['error']['message'] ?? 'Failed to initialize Stripe Checkout',
-                ], 400);
-            }
-        });
+            });
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
+        } catch (PaymentException $e) {
+            Log::warning('Checkout creation failed: ' . $e->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'message' => 'تعذر تجهيز بوابة الدفع في الوقت الحالي، يرجى المحاولة مرة أخرى.',
+            ], 502);
         } catch (\Throwable $e) {
-            \Log::error('PaymentController createCheckoutSession error: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
+            Log::error('PaymentController createCheckoutSession error: ' . $e->getMessage());
+
             return response()->json([
                 'success' => false,
                 'message' => 'تعذر تجهيز بوابة الدفع في الوقت الحالي، يرجى المحاولة مرة أخرى.',
@@ -253,184 +238,254 @@ class PaymentController extends Controller
     }
 
     /**
-     * Handle return from Stripe Checkout
+     * Customer lands here from the hosted page (success/failure/cancel).
+     * The query string is NOT trusted: we re-check the provider before showing "paid".
+     */
+    public function paymentReturn(Request $request)
+    {
+        $order = $this->orderFromSignedReturn($request);
+
+        if (!$order) {
+            return view('stripe.checkout_return', ['status' => 'cancel', 'orderNumber' => '#NE----']);
+        }
+
+        try {
+            $order = $this->orderPayments->reconcile($order);
+        } catch (PaymentException $e) {
+            Log::warning('Return reconcile failed: ' . $e->getMessage(), ['order_id' => $order->id]);
+        }
+
+        $status = match (true) {
+            $order->payment_status === 'paid' => 'success',
+            in_array($order->payment_status, ['failed', 'expired'], true) => 'failed',
+            $order->payment_status === 'cancelled' || $request->query('result') === 'cancelled' => 'cancel',
+            $request->query('result') === 'failure' => 'failed',
+            default => 'pending',
+        };
+
+        return view('stripe.checkout_return', ['status' => $status, 'orderNumber' => $order->order_number]);
+    }
+
+    /**
+     * Legacy Stripe return URL (used by checkouts created before the migration).
+     * Previously this marked the order paid from ?status=success alone; it now verifies.
      */
     public function checkoutReturn(Request $request)
     {
-        $status = $request->query('status', 'success');
-        $rawOrderNumber = $request->query('order_number');
-        $sessionId = $request->query('session_id');
-
-        $order = null;
-
-        // 1. Try finding by order_number directly
-        if (!empty($rawOrderNumber)) {
-            $order = Order::where('order_number', $rawOrderNumber)->first();
-            if (!$order) {
-                // Try with or without '#' prefix
-                $altNumber = str_starts_with($rawOrderNumber, '#') ? ltrim($rawOrderNumber, '#') : '#' . $rawOrderNumber;
-                $order = Order::where('order_number', $altNumber)->first();
-            }
-        }
-
-        // 2. Try finding by Stripe session_id in notes
-        if (!$order && !empty($sessionId)) {
-            $order = Order::where('notes', 'like', "%{$sessionId}%")->first();
-        }
-
-        // 3. Fallback: Find latest payment_pending order
-        if (!$order && $status === 'success') {
-            $order = Order::where('status', 'payment_pending')
-                ->where('payment_method', 'stripe')
-                ->latest()
-                ->first();
-        }
-
+        $order = $this->findByOrderNumber((string) $request->query('order_number'));
         if ($order) {
-            $orderNumber = $order->order_number;
-            if ($status === 'success') {
-                $order->update([
-                    'payment_status' => 'paid',
-                    'status' => 'new', // NOW order is active and appears on Barista screen
-                ]);
-
-                try {
-                    event(new \App\Events\OrderCreated($order));
-                } catch (\Exception $e) {}
+            try {
+                $order = $this->orderPayments->reconcile($order);
+            } catch (PaymentException $e) {
+                // fall through: shown as pending
             }
-        } else {
-            $orderNumber = $rawOrderNumber ?? '#NE----';
         }
+
+        $status = !$order ? 'cancel'
+            : ($order->payment_status === 'paid' ? 'success'
+            : ($request->query('status') === 'cancel' ? 'cancel' : 'pending'));
 
         return view('stripe.checkout_return', [
             'status' => $status,
-            'orderNumber' => $orderNumber,
+            'orderNumber' => $order?->order_number ?? '#NE----',
         ]);
     }
 
     /**
-     * Verify payment status directly with Stripe
+     * Called by the app after returning from the hosted page. Same response shape as before.
      */
     public function verifyPayment(Request $request)
     {
-        $request->validate(['order_number' => 'required|string']);
-        $orderNumber = $request->order_number;
+        $request->validate(['order_number' => 'required|string|max:20']);
 
-        $order = Order::where('order_number', $orderNumber)->first();
-        if (!$order) {
-            $altNumber = str_starts_with($orderNumber, '#') ? ltrim($orderNumber, '#') : '#' . $orderNumber;
-            $order = Order::where('order_number', $altNumber)->first();
-        }
-
+        $order = $this->findByOrderNumber($request->order_number);
         if (!$order) {
             return response()->json(['success' => false, 'message' => 'Order not found'], 404);
         }
 
-        // If already marked as paid
-        if ($order->payment_status === 'paid' || $order->status !== 'payment_pending') {
-            return response()->json([
-                'success' => true,
-                'is_paid' => true,
-                'status' => $order->status,
-            ]);
-        }
-
-        // Query Stripe API directly to verify
-        $stripeSecret = env('STRIPE_SECRET') ?: config('services.stripe.secret');
-        if ($stripeSecret && preg_match('/cs_[a-zA-Z0-9_]+/', $order->notes ?? '', $matches)) {
-            $sessionId = $matches[0];
-            try {
-                $stripeRes = Http::withToken($stripeSecret)
-                    ->get("https://api.stripe.com/v1/checkout/sessions/{$sessionId}");
-                if ($stripeRes->successful()) {
-                    $sessionData = $stripeRes->json();
-                    if (($sessionData['payment_status'] ?? '') === 'paid') {
-                        $order->update([
-                            'payment_status' => 'paid',
-                            'status' => 'new',
-                        ]);
-                        try {
-                            event(new \App\Events\OrderCreated($order));
-                        } catch (\Exception $e) {}
-
-                        return response()->json([
-                            'success' => true,
-                            'is_paid' => true,
-                            'status' => 'new',
-                        ]);
-                    }
-                }
-            } catch (\Exception $e) {}
+        try {
+            $order = $this->orderPayments->reconcile($order);
+        } catch (PaymentException $e) {
+            Log::info('Verify: provider unreachable', ['order_id' => $order->id]);
         }
 
         return response()->json([
             'success' => true,
-            'is_paid' => false,
+            'is_paid' => $order->payment_status === 'paid',
             'status' => $order->status,
+            'payment_status' => $order->payment_status,
         ]);
     }
+
     /**
-     * Get Stripe Configuration Status & Publishable Key
+     * Nomod webhook. Signature verified (Svix scheme), duplicates ignored by event_id,
+     * and the order is only confirmed after re-fetching the checkout from the API.
      */
+    public function nomodWebhook(Request $request, NomodWebhookVerifier $verifier)
+    {
+        $raw = $request->getContent();
+
+        if (!$verifier->verify($raw, $request->header('svix-id'), $request->header('svix-timestamp'), $request->header('svix-signature'))) {
+            return response()->json(['message' => 'Invalid signature'], 400);
+        }
+
+        $payload = json_decode($raw, true) ?: [];
+        $eventId = (string) ($payload['event_id'] ?? $request->header('svix-id'));
+        $type = (string) ($payload['type'] ?? '');
+        $data = (array) ($payload['data'] ?? []);
+
+        $order = $this->orderFromWebhookData($data);
+
+        try {
+            PaymentWebhookEvent::create([
+                'provider' => 'nomod',
+                'event_id' => $eventId,
+                'type' => mb_substr($type, 0, 60),
+                'order_id' => $order?->id,
+            ]);
+        } catch (UniqueConstraintViolationException $e) {
+            return response()->json(['received' => true, 'duplicate' => true]);
+        }
+
+        if ($order && $order->payment_provider === 'nomod') {
+            if (in_array($type, ['charge.refunded', 'charge.partially_refunded'], true)) {
+                $order->update(['refund_status' => $type === 'charge.refunded' ? 'refunded' : 'partially_refunded']);
+            } else {
+                try {
+                    $this->orderPayments->reconcile($order);
+                } catch (PaymentException $e) {
+                    // Nomod retries failed deliveries; the reconcile command also catches it later.
+                    return response()->json(['message' => 'Temporarily unavailable'], 503);
+                }
+            }
+        }
+
+        return response()->json(['received' => true]);
+    }
+
+    /** Simulated hosted checkout page (mock provider only, never in production). */
+    public function mockCheckoutPage(string $id, MockGateway $mock)
+    {
+        abort_unless(config('payments.mock.allowed'), 404);
+        $data = $mock->peek($id);
+        abort_unless($data, 404);
+
+        return view('payments.mock_checkout', ['id' => $id, 'data' => $data]);
+    }
+
+    public function mockCheckoutAction(Request $request, string $id, MockGateway $mock)
+    {
+        abort_unless(config('payments.mock.allowed'), 404);
+        $result = $request->validate(['result' => 'required|in:paid,failed,cancelled'])['result'];
+        $data = $mock->simulate($id, $result);
+        abort_unless($data, 404);
+
+        $target = ['paid' => 'success', 'failed' => 'failure', 'cancelled' => 'cancelled'][$result];
+
+        return redirect()->away($data['urls'][$target]);
+    }
+
+    /** Public status endpoint the app reads (no secrets). Path kept: /stripe/config. */
     public function getConfig()
     {
-        $stripeSecret = env('STRIPE_SECRET') ?: config('services.stripe.secret');
-        $stripeKey = env('STRIPE_KEY') ?: config('services.stripe.key');
-
-        $isConfigured = !empty($stripeSecret) 
-            && !str_starts_with($stripeSecret, 'sk_test_YOUR') 
-            && $stripeSecret !== 'sk_test_placeholder_key';
-
-        $isLive = !empty($stripeSecret) && str_starts_with($stripeSecret, 'sk_live_');
+        $gateway = $this->payments->active();
 
         return response()->json([
             'success' => true,
-            'is_configured' => $isConfigured,
-            'is_live' => $isLive,
-            'is_sandbox' => !$isLive,
-            'publishable_key' => $stripeKey ?? '',
+            'provider' => $gateway->name(),
+            'is_configured' => $gateway->isConfigured(),
+            'is_live' => $gateway->isLive(),
+            'is_sandbox' => !$gateway->isLive(),
+            'publishable_key' => '',
         ]);
     }
 
     /**
-     * Update Stripe Keys directly from UI/Settings
+     * Disabled: this endpoint let any signed-in customer rewrite the server .env.
+     * Payment keys are managed only in server configuration now.
      */
     public function updateKeys(Request $request)
     {
-        $request->validate([
-            'publishable_key' => 'required|string',
-            'secret_key' => 'required|string',
-        ]);
-
-        $pubKey = trim($request->publishable_key);
-        $secKey = trim($request->secret_key);
-
-        $envPath = base_path('.env');
-        if (file_exists($envPath)) {
-            $envContent = file_get_contents($envPath);
-
-            if (preg_match('/^STRIPE_KEY=.*/m', $envContent)) {
-                $envContent = preg_replace('/^STRIPE_KEY=.*/m', 'STRIPE_KEY=' . $pubKey, $envContent);
-            } else {
-                $envContent .= "\nSTRIPE_KEY=" . $pubKey;
-            }
-
-            if (preg_match('/^STRIPE_SECRET=.*/m', $envContent)) {
-                $envContent = preg_replace('/^STRIPE_SECRET=.*/m', 'STRIPE_SECRET=' . $secKey, $envContent);
-            } else {
-                $envContent .= "\nSTRIPE_SECRET=" . $secKey;
-            }
-
-            file_put_contents($envPath, $envContent);
-        }
-
         return response()->json([
-            'success' => true,
-            'message' => 'Stripe keys updated successfully',
-            'publishable_key' => $pubKey,
-            'is_live' => str_starts_with($secKey, 'sk_live_'),
+            'success' => false,
+            'message' => 'Payment keys are managed in server configuration only.',
+        ], 403);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private function returnUrl(Order $order, string $result): string
+    {
+        $base = rtrim(config('payments.return_base_url') ?: config('app.url'), '/');
+        $ref = 'N8-' . $order->id;
+
+        return $base . '/api/v1/payments/return?' . http_build_query([
+            'ref' => $ref,
+            'result' => $result,
+            'sig' => $this->sign($ref),
         ]);
     }
+
+    private function sign(string $ref): string
+    {
+        return substr(hash_hmac('sha256', 'payment-return:' . $ref, (string) config('app.key')), 0, 32);
+    }
+
+    private function orderFromSignedReturn(Request $request): ?Order
+    {
+        $ref = (string) $request->query('ref');
+        $sig = (string) $request->query('sig');
+        if (!preg_match('/^N8-(\d+)$/', $ref, $m) || !hash_equals($this->sign($ref), $sig)) {
+            return null;
+        }
+
+        return Order::find((int) $m[1]);
+    }
+
+    private function orderFromWebhookData(array $data): ?Order
+    {
+        $candidates = [
+            $data['metadata']['order_id'] ?? null,
+            $data['reference_id'] ?? null,
+        ];
+        foreach (['success_url', 'failure_url', 'cancelled_url'] as $k) {
+            if (!empty($data[$k])) {
+                parse_str((string) parse_url($data[$k], PHP_URL_QUERY), $q);
+                $candidates[] = $q['ref'] ?? null;
+            }
+        }
+        foreach ($candidates as $c) {
+            if ($c && preg_match('/^(?:N8-)?(\d+)$/', (string) $c, $m)) {
+                if ($order = Order::find((int) $m[1])) {
+                    return $order;
+                }
+            }
+        }
+        foreach (['checkout_id', 'checkout', 'object_id'] as $k) {
+            if (!empty($data[$k]) && is_string($data[$k])) {
+                if ($order = Order::where('payment_reference', $data[$k])->first()) {
+                    return $order;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function findByOrderNumber(string $number): ?Order
+    {
+        if ($number === '') {
+            return null;
+        }
+        $alt = str_starts_with($number, '#') ? ltrim($number, '#') : '#' . $number;
+
+        return Order::whereIn('order_number', [$number, $alt])->latest('id')->first();
+    }
+
+    // ------------------------------------------------------------------
+    // Legacy Stripe direct-charge endpoints below are unchanged. The current
+    // app does not call them; they stay for old builds and as rollback.
+    // ------------------------------------------------------------------
 
     /**
      * Process card payment via Stripe
