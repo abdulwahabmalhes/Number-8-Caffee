@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\User;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -9,14 +10,15 @@ use Symfony\Component\HttpFoundation\Response;
 class AdminOnlyMiddleware
 {
     /**
-     * Handle an incoming request.
+     * Manager portal: only Super Admin / Branch Manager (or emails in ADMIN_EMAILS).
+     * Previously every staff account that was not Cashier/Barista got in.
      */
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
 
-        if ($user && ($user->hasRole('Cashier') || $user->hasRole('Barista'))) {
-            abort(403, 'عذراً، غير مصرح للكاشير أو الباريستا بالدخول إلى لوحة الإدارة.');
+        if (!$user instanceof User || !$user->isManager()) {
+            abort(403, 'عذراً، هذه الصفحة للإدارة فقط.');
         }
 
         return $next($request);

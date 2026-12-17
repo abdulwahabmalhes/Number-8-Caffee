@@ -62,6 +62,8 @@ class NomodGateway implements PaymentGateway
             'amount' => $this->money((float) $order->grand_total),
             'currency' => $currency,
             'items' => $items,
+            // Documented optional field: total discount; 'amount' is already after discount.
+            'discount' => $this->money((float) $order->discount_amount),
             'success_url' => $urls['success'],
             'failure_url' => $urls['failure'],
             'cancelled_url' => $urls['cancelled'],

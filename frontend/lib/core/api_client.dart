@@ -1,3 +1,4 @@
+import 'token_store.dart';
 import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -20,7 +21,7 @@ class ApiClient {
     _serverIp = savedIp;
     _dio.options.baseUrl = baseUrl;
     
-    final token = prefs.getString('auth_token');
+    final token = await TokenStore.read();
     if (token != null) {
       _dio.options.headers['Authorization'] = 'Bearer $token';
     }

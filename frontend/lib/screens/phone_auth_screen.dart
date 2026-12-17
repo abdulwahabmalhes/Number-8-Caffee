@@ -13,7 +13,10 @@ import '../providers/auth_provider.dart';
 import 'main_screen.dart';
 
 class PhoneAuthScreen extends ConsumerStatefulWidget {
-  const PhoneAuthScreen({super.key});
+  /// Opened from the cart/payment: only phone + OTP, then returns `true` to the caller.
+  final bool forCheckout;
+
+  const PhoneAuthScreen({super.key, this.forCheckout = false});
 
   @override
   ConsumerState<PhoneAuthScreen> createState() => _PhoneAuthScreenState();
@@ -132,6 +135,10 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
     await ref.read(authProvider.notifier).login(token, user);
 
     if (!mounted) return;
+    if (widget.forCheckout) {
+      Navigator.pop(context, true); // back to payment, which continues the order
+      return;
+    }
     Navigator.pushAndRemoveUntil(
       context,
       MaterialPageRoute(builder: (_) => const MainScreen()),
@@ -180,7 +187,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
       setState(() => _errorMessage = isArabic ? 'يرجى إدخال رقم هاتف صحيح' : 'Please enter a valid phone number');
       return;
     }
-    if (name.isEmpty) {
+    if (name.isEmpty && !widget.forCheckout) {
       setState(() => _errorMessage = isArabic ? 'يرجى إدخال الاسم' : 'Please enter your name');
       return;
     }
@@ -386,7 +393,9 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
                         Text(
                           _otpSent
                               ? (isArabic ? 'التحقق من رقم الهاتف' : 'Verify Phone Number')
-                              : (isArabic ? 'تسجيل الدخول / حساب جديد' : 'Login / Register'),
+                              : widget.forCheckout
+                                  ? (isArabic ? 'أدخل رقم موبايلك لإتمام الطلب' : 'Enter your mobile to place the order')
+                                  : (isArabic ? 'تسجيل الدخول / حساب جديد' : 'Login / Register'),
                           style: GoogleFonts.tajawal(
                             fontSize: 26,
                             fontWeight: FontWeight.w800,
@@ -411,8 +420,8 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
                         const SizedBox(height: 28),
 
                         if (!_otpSent) ...[
-                          // Name Field
-                          Container(
+                          // Name Field (not needed when verifying at checkout)
+                          if (!widget.forCheckout) Container(
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(16),
@@ -473,7 +482,7 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
                           const SizedBox(height: 14),
 
                           // Optional Password Field
-                          Container(
+                          if (!widget.forCheckout) Container(
                             decoration: BoxDecoration(
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(16),
@@ -648,6 +657,27 @@ class _PhoneAuthScreenState extends ConsumerState<PhoneAuthScreen> {
                                   style: GoogleFonts.tajawal(fontSize: 16, fontWeight: FontWeight.w800),
                                 ),
                         ),
+                        if (!widget.forCheckout && !_otpSent) ...[
+                          const SizedBox(height: 12),
+                          TextButton(
+                            onPressed: _isLoading
+                                ? null
+                                : () async {
+                                    await ref.read(authProvider.notifier).continueAsGuest();
+                                    if (!context.mounted) return;
+                                    Navigator.pushAndRemoveUntil(
+                                      context,
+                                      MaterialPageRoute(builder: (_) => const MainScreen()),
+                                      (route) => false,
+                                    );
+                                  },
+                            style: TextButton.styleFrom(minimumSize: const Size(double.infinity, 48)),
+                            child: Text(
+                              isArabic ? 'تصفح واطلب كزائر' : 'Continue as guest',
+                              style: GoogleFonts.tajawal(fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.primaryBlack),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),

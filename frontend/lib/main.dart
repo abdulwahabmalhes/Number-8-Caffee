@@ -44,7 +44,7 @@ class AuthWrapper extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final authState = ref.watch(authProvider);
 
-    if (authState.isAuthenticated) {
+    if (authState.isAuthenticated || authState.isGuest) {
       return const MainScreen();
     } else {
       return const IntroScreen();

@@ -48,6 +48,10 @@ class StripeGateway implements PaymentGateway
             'metadata' => ['order_id' => $order->id, 'order_number' => $order->order_number],
         ];
         $currency = strtolower(config('payments.currency', 'AED'));
+        if ((float) $order->discount_amount > 0) {
+            // Stripe line items cannot be negative: charge the discounted total as one line.
+            $lines = [['name' => 'NUMBER EIGHT ' . $order->order_number, 'quantity' => 1, 'unit_amount' => (float) $order->grand_total]];
+        }
         foreach ($lines as $i => $line) {
             $params["line_items[{$i}][price_data][currency]"] = $currency;
             $params["line_items[{$i}][price_data][product_data][name]"] = $line['name'];

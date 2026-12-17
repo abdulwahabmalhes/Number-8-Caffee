@@ -24,11 +24,15 @@ class OrderController extends Controller
             'branch_id' => 'nullable|integer|exists:branches,id',
             'order_type' => 'nullable|string',
             'payment_method' => 'nullable|string|in:cash,wallet,pay_at_cashier',
+            'notes' => 'nullable|string|max:500',
+            'coupon_code' => 'nullable|string|max:50',
+            'redeem_loyalty' => 'nullable|boolean',
         ]);
 
         try {
             return DB::transaction(function () use ($request) {
             $totalAmount = 0;
+            $unitPrices = [];
             // First pass to calculate total
             foreach ($request->items as $item) {
                 $product = \App\Models\Product::find($item['product_id']);
@@ -45,6 +49,9 @@ class OrderController extends Controller
                     }
                 }
                 $totalAmount += $itemBase * $item['quantity'];
+                for ($u = 0; $u < (int) $item['quantity']; $u++) {
+                    $unitPrices[] = $itemBase;
+                }
             }
 
             $vehicleId = null;
@@ -70,12 +77,19 @@ class OrderController extends Controller
             }
 
             // Determine branch_id and table_id
-            $branchId = $request->branch_id ?? 1;
-            $tableId = $request->order_type === 'table' ? ($request->table_id ?? 1) : null;
+            // (ids already validated with exists:); fall back to the first real row, never a hard-coded 1
+            $branchId = $request->branch_id ?? \App\Models\Branch::query()->value('id');
+            $tableId = $request->order_type === 'table' ? ($request->table_id ?? \App\Models\Table::query()->value('id')) : null;
 
             // Determine customer_id from authenticated sanctum customer
             $customer = $request->user();
             $customerId = $customer ? $customer->id : null;
+
+            $serviceFee = $request->order_type === 'table' ? 2.0 : 0.0;
+            $discounts = app(\App\Services\Orders\OrderDiscounts::class)->calculate(
+                $customer instanceof \App\Models\Customer ? $customer : null,
+                round($totalAmount, 2), $unitPrices, $request->coupon_code, $request->boolean('redeem_loyalty')
+            );
 
             $order = Order::create([
                 'branch_id' => $branchId,
@@ -83,7 +97,7 @@ class OrderController extends Controller
                 'vehicle_id' => $vehicleId,
                 'customer_id' => $customerId,
                 'order_type' => $request->order_type ?? 'table',
-                'order_number' => '#NE' . rand(1000, 9999), // matching standard format
+                'order_number' => Order::newNumber(),
                 'status' => 'new',
                 'payment_method' => $request->payment_method ?? 'cash',
                 // Offline orders are collected at the counter. Online payments must go through
@@ -91,8 +105,11 @@ class OrderController extends Controller
                 // mark an order "paid" just by sending a payment_method or reference.
                 'payment_status' => 'pending',
                 'notes' => $request->notes ?? null,
-                'grand_total' => $totalAmount + ($request->order_type === 'table' ? 2.0 : 0.0), // Include service fee if table
-                'subtotal' => $totalAmount,
+                'subtotal' => round($totalAmount, 2),
+                'discount_amount' => $discounts['total'],
+                'coupon_code' => $discounts['coupon_code'],
+                'loyalty_discount' => $discounts['loyalty_discount'],
+                'grand_total' => round($totalAmount - $discounts['total'] + $serviceFee, 2),
                 'tax_amount' => 0,
                 'session_id' => $request->session_id,
             ]);
@@ -145,6 +162,8 @@ class OrderController extends Controller
                 'order_number' => $order->order_number,
             ]);
         });
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             \Log::error('OrderController checkout error: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
             return response()->json([
@@ -164,13 +183,24 @@ class OrderController extends Controller
             return response()->json(['success' => false, 'message' => 'Order not found'], 404);
         }
 
-        return response()->json([
+        $base = [
             'success' => true,
             'status' => $order->status,
             'payment_status' => $order->payment_status,
             'payment_method' => $order->payment_method,
-            'order' => $order,
-        ]);
+        ];
+
+        // Order numbers are short and guessable: full details (items, vehicle, table)
+        // and the receipt link go only to the customer who owns the order.
+        $viewer = auth('sanctum')->user();
+        if ($viewer instanceof \App\Models\Customer && (int) $order->customer_id === (int) $viewer->id) {
+            $base['order'] = $order;
+            if ($order->status !== 'payment_pending') {
+                $base['receipt_url'] = \Illuminate\Support\Facades\URL::signedRoute('public.receipt', ['order_number' => ltrim($order->order_number, '#')]);
+            }
+        }
+
+        return response()->json($base);
     }
 
     public function index(Request $request)

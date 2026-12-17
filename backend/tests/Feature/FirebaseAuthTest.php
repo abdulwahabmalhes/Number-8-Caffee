@@ -19,8 +19,12 @@ class FirebaseAuthTest extends TestCase
             'private_key_type' => OPENSSL_KEYTYPE_RSA,
         ]);
 
-        $csr = openssl_csr_new(['commonName' => 'firebase-test'], $privKey);
-        $x509 = openssl_csr_sign($csr, null, $privKey, 1);
+        $csr = @openssl_csr_new(['commonName' => 'firebase-test'], $privKey);
+        $x509 = $csr ? @openssl_csr_sign($csr, null, $privKey, 1) : false;
+        if (!$x509) {
+            // Happens on PHP builds without an openssl.cnf (e.g. XAMPP on Windows); runs on Linux/CI.
+            $this->markTestSkipped('OpenSSL cannot sign test certificates here (missing openssl.cnf)');
+        }
         openssl_x509_export($x509, $certPem);
 
         return [$privKey, $certPem];

@@ -31,33 +31,13 @@ class OfferApiController extends Controller
             'subtotal' => 'nullable|numeric',
         ]);
 
-        $code = strtoupper(trim($request->code));
-        $subtotal = (float)($request->subtotal ?? 0);
-
-        $offer = Offer::where('is_active', true)
-            ->whereRaw('UPPER(coupon_code) = ?', [$code])
-            ->first();
-
-        if (!$offer) {
-            return response()->json([
-                'success' => false,
-                'message' => 'كود الخصم غير صالح أو منتهي الصلاحية'
-            ], 422);
+        $subtotal = (float) ($request->subtotal ?? 0);
+        $res = app(\App\Services\Orders\CouponService::class)->evaluate($request->code, $subtotal);
+        if (isset($res['error'])) {
+            return response()->json(['success' => false, 'message' => $res['error']], 422);
         }
-
-        if ($offer->min_order_amount > 0 && $subtotal < $offer->min_order_amount) {
-            return response()->json([
-                'success' => false,
-                'message' => "الحد الأدنى لتطبيق هذا الكوبون هو {$offer->min_order_amount} درهم"
-            ], 422);
-        }
-
-        $discount = 0.0;
-        if ($offer->discount_type === 'percentage') {
-            $discount = round(($subtotal * $offer->discount_value) / 100, 2);
-        } else {
-            $discount = min($subtotal, (float)$offer->discount_value);
-        }
+        $offer = $res['offer'];
+        $discount = $res['discount'];
 
         return response()->json([
             'success' => true,

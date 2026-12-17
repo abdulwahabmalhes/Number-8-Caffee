@@ -48,6 +48,8 @@ class PaymentController extends Controller
             'branch_id' => 'nullable|integer',
             'order_type' => 'nullable|string|in:table,car,pickup,delivery,takeaway',
             'vehicle_details' => 'nullable|array',
+            'coupon_code' => 'nullable|string|max:50',
+            'redeem_loyalty' => 'nullable|boolean',
         ]);
 
         $gateway = $this->payments->active();
@@ -76,6 +78,7 @@ class PaymentController extends Controller
                 $totalAmount = 0;
                 $lines = [];
                 $prepared = [];
+                $unitPrices = [];
 
                 foreach ($request->items as $item) {
                     $product = Product::find($item['product_id']);
@@ -93,6 +96,9 @@ class PaymentController extends Controller
                     }
                     $unitPrice = (float) $product->price + $optionsCost;
                     $totalAmount += $unitPrice * (int) $item['quantity'];
+                    for ($u = 0; $u < (int) $item['quantity']; $u++) {
+                        $unitPrices[] = $unitPrice;
+                    }
 
                     $name = $product->name_ar ?? $product->name_en;
                     if ($optionNames) {
@@ -102,11 +108,17 @@ class PaymentController extends Controller
                     $prepared[] = compact('product', 'unitPrice', 'optionModels', 'item');
                 }
 
+                $itemsSubtotal = round($totalAmount, 2);
+                $discounts = app(\App\Services\Orders\OrderDiscounts::class)->calculate(
+                    $user instanceof \App\Models\Customer ? $user : null,
+                    $itemsSubtotal, $unitPrices, $request->coupon_code, $request->boolean('redeem_loyalty')
+                );
+
                 $serviceFee = ($request->order_type === 'table') ? 2.0 : 0.0;
                 if ($serviceFee > 0) {
                     $lines[] = ['name' => 'رسوم خدمة الطاولة / Table Service Fee', 'quantity' => 1, 'unit_amount' => $serviceFee];
-                    $totalAmount += $serviceFee;
                 }
+                $totalAmount = round($itemsSubtotal - $discounts['total'] + $serviceFee, 2);
 
                 if ($reuse && abs((float) $reuse->grand_total - $totalAmount) < 0.01) {
                     return response()->json([
@@ -154,14 +166,17 @@ class PaymentController extends Controller
                     'vehicle_id' => $vehicleId,
                     'customer_id' => $user?->id,
                     'order_type' => $request->order_type ?? 'table',
-                    'order_number' => $this->newOrderNumber(),
+                    'order_number' => Order::newNumber(),
                     'status' => 'payment_pending', // hidden from barista until payment is verified
                     'payment_method' => $gateway->name(),
                     'payment_provider' => $gateway->name(),
                     'payment_status' => 'pending',
                     'payment_currency' => strtoupper(config('payments.currency', 'AED')),
-                    'grand_total' => round($totalAmount, 2),
-                    'subtotal' => round($totalAmount - $serviceFee, 2),
+                    'grand_total' => $totalAmount,
+                    'subtotal' => $itemsSubtotal,
+                    'discount_amount' => $discounts['total'],
+                    'coupon_code' => $discounts['coupon_code'],
+                    'loyalty_discount' => $discounts['loyalty_discount'],
                     'tax_amount' => 0,
                     'session_id' => $request->session_id,
                 ]);
@@ -203,6 +218,8 @@ class PaymentController extends Controller
                     'provider' => $gateway->name(),
                 ]);
             });
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e;
         } catch (PaymentException $e) {
             Log::warning('Checkout creation failed: ' . $e->getMessage());
 
@@ -396,19 +413,6 @@ class PaymentController extends Controller
     }
 
     // ---------------------------------------------------------------- helpers
-
-    private function newOrderNumber(): string
-    {
-        // Same "#NE####" format as before, but checked for collisions.
-        for ($i = 0; $i < 20; $i++) {
-            $n = '#NE' . random_int(1000, 9999);
-            if (!Order::where('order_number', $n)->exists()) {
-                return $n;
-            }
-        }
-
-        return '#NE' . random_int(10000, 99999);
-    }
 
     private function returnUrl(Order $order, string $result): string
     {

@@ -46,7 +46,7 @@ class CustomerAuthController extends Controller
 
         if ($customer) {
             if (!empty($customer->password) && $request->filled('password')) {
-                if (!Hash::check($request->password, $customer->password) && $customer->password !== $request->password) {
+                if (!$this->passwordMatches($customer, $request->password)) {
                     return response()->json([
                         'success' => false,
                         'message' => 'كلمة المرور غير صحيحة / Incorrect password',
@@ -213,6 +213,9 @@ class CustomerAuthController extends Controller
 
     public function sendOtp(Request $request)
     {
+        if ($blocked = $this->serverOtpDisabled()) {
+            return $blocked;
+        }
         $request->validate([
             'phone' => 'required|string|min:9',
             'name' => 'nullable|string',
@@ -224,7 +227,7 @@ class CustomerAuthController extends Controller
 
         if ($customer) {
             if (!empty($customer->password) && $request->filled('password')) {
-                if (!Hash::check($request->password, $customer->password) && $customer->password !== $request->password) {
+                if (!$this->passwordMatches($customer, $request->password)) {
                     return response()->json([
                         'success' => false,
                         'message' => 'كلمة المرور غير صحيحة / Incorrect password',
@@ -252,8 +255,7 @@ class CustomerAuthController extends Controller
         $customer->save();
 
         Log::info('Customer login OTP generated', [
-            'phone' => $customer->phone,
-            'otp' => $otp,
+            'customer_id' => $customer->id,
         ]);
 
         $response = [
@@ -262,7 +264,7 @@ class CustomerAuthController extends Controller
             'expires_in' => 300,
         ];
 
-        if (config('app.debug')) {
+        if (app()->environment('local') && config('app.debug')) {
             $response['dev_otp'] = $otp;
         }
 
@@ -271,6 +273,9 @@ class CustomerAuthController extends Controller
 
     public function verifyOtp(Request $request)
     {
+        if ($blocked = $this->serverOtpDisabled()) {
+            return $blocked;
+        }
         $request->validate([
             'phone' => 'required|string|min:9',
             'otp' => 'required|string|size:6',
@@ -295,7 +300,7 @@ class CustomerAuthController extends Controller
             ], 422);
         }
 
-        if (!Hash::check($request->otp, $customer->otp_code) && $customer->otp_code !== $request->otp) {
+        if (!$this->safeHashCheck($request->otp, $customer->otp_code)) {
             return response()->json([
                 'success' => false,
                 'message' => 'رمز التحقق غير صحيح / Invalid OTP code',
@@ -303,7 +308,7 @@ class CustomerAuthController extends Controller
         }
 
         if (!empty($customer->password) && $request->filled('password')) {
-            if (!Hash::check($request->password, $customer->password) && $customer->password !== $request->password) {
+            if (!$this->passwordMatches($customer, $request->password)) {
                 return response()->json([
                     'success' => false,
                     'message' => 'كلمة المرور غير صحيحة / Incorrect password',
@@ -338,6 +343,12 @@ class CustomerAuthController extends Controller
 
     public function login(Request $request)
     {
+        // Disabled: it issued a token for any phone number without proving ownership.
+        // Customers sign in with Firebase phone OTP (/auth/firebase-login).
+        return response()->json([
+            'success' => false,
+            'message' => 'يرجى تحديث التطبيق وتسجيل الدخول برمز التحقق / Please update the app and sign in with the SMS code',
+        ], 410);
         $request->validate([
             'phone' => 'required|string',
             'name' => 'nullable|string',
@@ -350,7 +361,7 @@ class CustomerAuthController extends Controller
         if ($customer) {
             // If customer has a password, verify it
             if (!empty($customer->password) && $request->filled('password')) {
-                if (!\Illuminate\Support\Facades\Hash::check($request->password, $customer->password) && $customer->password !== $request->password) {
+                if (!$this->passwordMatches($customer, $request->password)) {
                     return response()->json([
                         'success' => false,
                         'message' => 'كلمة المرور غير صحيحة / Incorrect password'
@@ -415,5 +426,50 @@ class CustomerAuthController extends Controller
             'success' => true,
             'message' => 'Account deleted successfully',
         ]);
+    }
+/** Server-generated OTP has no SMS sender; only Firebase OTP is allowed unless explicitly enabled. */
+    private function serverOtpDisabled()
+    {
+        if (config('auth.server_otp_enabled')) {
+            return null;
+        }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'يرجى استخدام التحقق عبر الرسائل في التطبيق / Please use SMS verification in the app',
+        ], 410);
+    }
+
+    private function safeHashCheck(?string $plain, ?string $hash): bool
+    {
+        if ($plain === null || $hash === null || $hash === '') {
+            return false;
+        }
+        try {
+            return Hash::check($plain, $hash);
+        } catch (\RuntimeException $e) {
+            return false; // stored value is not a valid hash
+        }
+    }
+
+    /**
+     * Hashed comparison. Accounts created before hashing was enforced may still hold
+     * a plaintext password: it is accepted once (the phone was already verified by OTP)
+     * and immediately re-hashed.
+     */
+    private function passwordMatches(Customer $customer, string $given): bool
+    {
+        $stored = (string) $customer->password;
+        if (Hash::info($stored)['algoName'] !== 'unknown') {
+            return $this->safeHashCheck($given, $stored);
+        }
+        if (hash_equals($stored, $given)) {
+            $customer->password = Hash::make($given);
+            $customer->save();
+
+            return true;
+        }
+
+        return false;
     }
 }

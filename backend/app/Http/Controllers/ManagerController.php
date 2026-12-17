@@ -58,12 +58,12 @@ class ManagerController extends Controller
         }])->orderBy('orders_count', 'desc')->get();
 
         // Calculate cups for each customer based on configurable target
+        // Same rules as the app (cups, not orders; redeemed rewards subtracted).
+        $loyalty = app(\App\Services\Orders\LoyaltyService::class);
         foreach ($customers as $customer) {
-            $customer->total_cups = $customer->orders_count;
-            $customer->cups_remaining = $loyaltyTargetCups - ($customer->total_cups % $loyaltyTargetCups);
-            if ($customer->cups_remaining == $loyaltyTargetCups && $customer->total_cups > 0) {
-                $customer->cups_remaining = 0; // Means they have a reward ready to claim!
-            }
+            $st = $loyalty->status($customer);
+            $customer->total_cups = $st['total_cups'];
+            $customer->cups_remaining = $st['rewards_available'] > 0 ? 0 : $st['cups_to_next_reward'];
         }
 
         return view('manager.customers', compact('customers', 'loyaltyTargetCups'));

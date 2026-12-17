@@ -34,4 +34,19 @@ class OrderStatusUpdated implements ShouldBroadcast
             new Channel('orders'),
         ];
     }
+    /**
+     * Public channel: send only what the barista/status screens need, never customer data.
+     */
+    public function broadcastWith(): array
+    {
+        return [
+            "order" => [
+                "id" => $this->order->id,
+                "order_number" => $this->order->order_number,
+                "status" => $this->order->status,
+                "order_type" => $this->order->order_type,
+                "payment_status" => $this->order->payment_status,
+            ],
+        ];
+    }
 }

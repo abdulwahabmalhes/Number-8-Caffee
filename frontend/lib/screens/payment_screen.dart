@@ -18,10 +18,14 @@ enum PaymentType { online, n8Wallet, cashOnDelivery }
 
 class PaymentScreen extends ConsumerStatefulWidget {
   final double totalAmount;
+  final String? couponCode;
+  final bool redeemLoyalty;
 
   const PaymentScreen({
     super.key,
     required this.totalAmount,
+    this.couponCode,
+    this.redeemLoyalty = false,
   });
 
   @override
@@ -104,10 +108,14 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
     if (_isProcessing) return;
     final auth = ref.read(authProvider);
     if (!auth.isAuthenticated) {
-      Navigator.push(
+      // Guest: verify the mobile number by OTP, then carry on with the same order.
+      final verified = await Navigator.push<bool>(
         context,
-        MaterialPageRoute(builder: (_) => const PhoneAuthScreen()),
+        MaterialPageRoute(builder: (_) => const PhoneAuthScreen(forCheckout: true)),
       );
+      if (verified == true && mounted) {
+        await _handlePayment();
+      }
       return;
     }
 
@@ -142,7 +150,9 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
           'order_type': session.orderType,
           'items': itemsPayload,
           'table_id': session.tableId,
-          'branch_id': session.branchId ?? 1,
+          if (session.branchId != null) 'branch_id': session.branchId,
+          if (widget.couponCode != null) 'coupon_code': widget.couponCode,
+          'redeem_loyalty': widget.redeemLoyalty,
         };
 
         if (session.orderType == 'car' && session.vehicleDetails != null) {
@@ -221,7 +231,9 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
         'items': itemsPayload,
         'payment_method': _selectedType == PaymentType.n8Wallet ? 'wallet' : 'cash',
         'table_id': session.tableId,
-        'branch_id': session.branchId ?? 1,
+        if (session.branchId != null) 'branch_id': session.branchId,
+        if (widget.couponCode != null) 'coupon_code': widget.couponCode,
+        'redeem_loyalty': widget.redeemLoyalty,
       };
 
       if (session.orderType == 'car' && session.vehicleDetails != null) {
