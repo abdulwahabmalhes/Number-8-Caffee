@@ -143,6 +143,16 @@
 
             <button onclick="returnToApp()" class="btn">العودة للتطبيق لمتابعة الطلب 📱</button>
             <p class="hint-text">إذا لم يعد المتصفح تلقائياً، يمكنك إغلاق هذه الصفحة والرجوع للتطبيق وستجد طلبك قيد التحضير.</p>
+        @elseif($status === 'pending')
+            <div class="icon-circle success-circle">…</div>
+            <h1>جاري التحقق من الدفع</h1>
+            <p>لم يصلنا تأكيد البنك بعد. ارجع للتطبيق وسيتم تحديث حالة طلبك تلقائياً خلال لحظات.</p>
+            <button onclick="returnToApp()" class="btn">العودة للتطبيق</button>
+        @elseif($status === 'failed')
+            <div class="icon-circle cancel-circle">✕</div>
+            <h1>لم تتم عملية الدفع</h1>
+            <p>تعذّر إتمام الدفع ولم يتم تأكيد الطلب. يمكنك الرجوع للتطبيق والمحاولة مجدداً.</p>
+            <button onclick="returnToApp()" class="btn">العودة للتطبيق</button>
         @else
             <div class="icon-circle cancel-circle">✕</div>
             <h1>تم إلغاء عملية الدفع</h1>

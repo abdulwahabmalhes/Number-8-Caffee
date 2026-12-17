@@ -42,13 +42,13 @@ class N8Drawer extends ConsumerWidget {
                   isArabic
                       ? 'تطبيق NUMBER EIGHT يحترم خصوصيتك بالكامل ويخضع للأنظمة المعمول بها في دولة الإمارات العربية المتحدة.\n\n'
                         '1. جمع البيانات:\nنجمع بيانات الاسم ورقم الهاتف وتفاصيل السيارة (في طلبات الاستلام بالسيارة) لتسهيل تجهيز وتقديم طلبك بدقة.\n\n'
-                        '2. أمان المدفوعات:\nتتم معالجة المدفوعات بأمان عبر بوابة Stripe المعتمدة وApple Pay دون تخزين أي أرقام بطاقات سرية على أجهزتنا أو خوادمنا.\n\n'
+                        '2. أمان المدفوعات:\nتتم معالجة المدفوعات بأمان عبر بوابة دفع معتمدة وApple Pay دون تخزين أي أرقام بطاقات سرية على أجهزتنا أو خوادمنا.\n\n'
                         '3. حذف الحساب:\nيمكنك حذف حسابك وبياناتك نهائياً في أي وقت عبر شاشة الحساب، مع الاحتفاظ بالسجلات المحاسبية والضريبية وفق القوانين.\n\n'
                         'فرع الخبيصي — العين — الإمارات العربية المتحدة.\n'
                         'للاستفسار: info@no8.ae'
                       : 'NUMBER EIGHT respects your privacy in accordance with UAE laws.\n\n'
                         '1. Data Collection:\nWe collect name, phone, and vehicle details (for car pickup) to accurately prepare and deliver your orders.\n\n'
-                        '2. Payment Security:\nPayments are securely processed via Stripe and Apple Pay. We do not store sensitive card data on our servers.\n\n'
+                        '2. Payment Security:\nPayments are securely processed via a certified payment gateway and Apple Pay. We do not store sensitive card data on our servers.\n\n'
                         '3. Account Deletion:\nYou can permanently delete your account and personal data anytime from the Account screen, with financial records retained as required by tax laws.\n\n'
                         'Al Khabisi Branch — Al Ain — UAE.\n'
                         'Contact: info@no8.ae',

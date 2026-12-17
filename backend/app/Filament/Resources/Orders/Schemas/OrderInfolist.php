@@ -42,6 +42,13 @@ class OrderInfolist
                 TextEntry::make('payment_method')
                     ->placeholder('-'),
                 TextEntry::make('payment_status'),
+                TextEntry::make('payment_provider')->label('Gateway')->placeholder('-'),
+                TextEntry::make('payment_reference')->label('Checkout reference')->copyable()->placeholder('-'),
+                TextEntry::make('payment_charge_id')->label('Charge / transaction ID')->copyable()->placeholder('-'),
+                TextEntry::make('payment_currency')->label('Currency')->placeholder('-'),
+                TextEntry::make('paid_at')->dateTime()->placeholder('-'),
+                TextEntry::make('refund_status')->label('Refund')->placeholder('-'),
+                TextEntry::make('payment_error')->label('Reconciliation issue')->color('danger')->placeholder('-'),
                 TextEntry::make('notes')
                     ->placeholder('-')
                     ->columnSpanFull(),

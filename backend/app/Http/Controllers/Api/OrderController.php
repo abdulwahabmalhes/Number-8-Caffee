@@ -23,7 +23,7 @@ class OrderController extends Controller
             'table_id' => 'nullable|integer|exists:tables,id',
             'branch_id' => 'nullable|integer|exists:branches,id',
             'order_type' => 'nullable|string',
-            'payment_method' => 'nullable|string',
+            'payment_method' => 'nullable|string|in:cash,wallet,pay_at_cashier',
         ]);
 
         try {
@@ -86,8 +86,11 @@ class OrderController extends Controller
                 'order_number' => '#NE' . rand(1000, 9999), // matching standard format
                 'status' => 'new',
                 'payment_method' => $request->payment_method ?? 'cash',
-                'payment_status' => ($request->payment_method === 'cash') ? 'pending' : 'paid',
-                'notes' => $request->payment_reference ? ('Stripe Ref: ' . $request->payment_reference) : ($request->notes ?? null),
+                // Offline orders are collected at the counter. Online payments must go through
+                // /payments/checkout so the provider confirms them; a client can no longer
+                // mark an order "paid" just by sending a payment_method or reference.
+                'payment_status' => 'pending',
+                'notes' => $request->notes ?? null,
                 'grand_total' => $totalAmount + ($request->order_type === 'table' ? 2.0 : 0.0), // Include service fee if table
                 'subtotal' => $totalAmount,
                 'tax_amount' => 0,

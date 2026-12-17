@@ -33,13 +33,24 @@ Route::prefix('v1')->group(function () {
             'free_cup_number' => $target + 1,
         ]);
     });
+    // Provider-neutral payment routes (Nomod / mock / legacy Stripe via PAYMENT_PROVIDER)
+    Route::get('/payments/config', [\App\Http\Controllers\Api\PaymentController::class, 'getConfig']);
+    Route::post('/payments/checkout', [\App\Http\Controllers\Api\PaymentController::class, 'createCheckoutSession'])->middleware(['auth:sanctum', 'throttle:10,1']);
+    Route::post('/payments/verify', [\App\Http\Controllers\Api\PaymentController::class, 'verifyPayment'])->middleware('throttle:30,1');
+    Route::get('/payments/return', [\App\Http\Controllers\Api\PaymentController::class, 'paymentReturn'])->middleware('throttle:30,1');
+    Route::post('/payments/webhook/nomod', [\App\Http\Controllers\Api\PaymentController::class, 'nomodWebhook'])->middleware('throttle:120,1');
+    Route::get('/payments/mock/{id}', [\App\Http\Controllers\Api\PaymentController::class, 'mockCheckoutPage']);
+    Route::post('/payments/mock/{id}', [\App\Http\Controllers\Api\PaymentController::class, 'mockCheckoutAction']);
+
+    // Legacy paths kept so already-published app builds keep working.
+    // create-checkout-session / verify-payment now go through the active provider.
     Route::get('/stripe/config', [\App\Http\Controllers\Api\PaymentController::class, 'getConfig']);
     Route::post('/stripe/update-keys', [\App\Http\Controllers\Api\PaymentController::class, 'updateKeys'])->middleware('auth:sanctum');
     Route::post('/stripe/process-card-payment', [\App\Http\Controllers\Api\PaymentController::class, 'processCardPayment'])->middleware('auth:sanctum');
     Route::post('/stripe/process-wallet-payment', [\App\Http\Controllers\Api\PaymentController::class, 'processWalletPayment'])->middleware('auth:sanctum');
     Route::post('/stripe/create-payment-intent', [\App\Http\Controllers\Api\PaymentController::class, 'createPaymentIntent'])->middleware('auth:sanctum');
-    Route::post('/stripe/create-checkout-session', [\App\Http\Controllers\Api\PaymentController::class, 'createCheckoutSession'])->middleware('auth:sanctum');
-    Route::post('/stripe/verify-payment', [\App\Http\Controllers\Api\PaymentController::class, 'verifyPayment']);
+    Route::post('/stripe/create-checkout-session', [\App\Http\Controllers\Api\PaymentController::class, 'createCheckoutSession'])->middleware(['auth:sanctum', 'throttle:10,1']);
+    Route::post('/stripe/verify-payment', [\App\Http\Controllers\Api\PaymentController::class, 'verifyPayment'])->middleware('throttle:30,1');
     Route::get('/stripe/checkout-return', [\App\Http\Controllers\Api\PaymentController::class, 'checkoutReturn']);
     Route::post('/checkout', [OrderController::class, 'checkout'])->middleware('auth:sanctum');
     Route::get('/orders', [OrderController::class, 'index'])->middleware('auth:sanctum');

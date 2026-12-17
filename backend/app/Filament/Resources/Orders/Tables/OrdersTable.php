@@ -58,8 +58,37 @@ class OrdersTable
                     ->color(fn (string $state): string => match ($state) {
                         'unpaid' => 'danger',
                         'paid' => 'success',
+                        'failed', 'cancelled', 'expired' => 'danger',
                         default => 'gray',
                     }),
+                TextColumn::make('payment_provider')
+                    ->label('Gateway')
+                    ->badge()
+                    ->placeholder('—')
+                    ->color(fn (?string $state): string => match ($state) {
+                        'nomod' => 'success',
+                        'stripe' => 'info',
+                        'mock' => 'warning',
+                        default => 'gray',
+                    })
+                    ->toggleable(),
+                TextColumn::make('payment_reference')
+                    ->label('Payment Ref')
+                    ->searchable()
+                    ->copyable()
+                    ->limit(14)
+                    ->placeholder('—')
+                    ->toggleable(isToggledHiddenByDefault: true),
+                TextColumn::make('refund_status')
+                    ->label('Refund')
+                    ->badge()
+                    ->color('danger')
+                    ->placeholder('—')
+                    ->toggleable(isToggledHiddenByDefault: true),
+                TextColumn::make('paid_at')
+                    ->dateTime()
+                    ->placeholder('—')
+                    ->toggleable(isToggledHiddenByDefault: true),
                 TextColumn::make('created_at')
                     ->dateTime()
                     ->sortable()
@@ -74,7 +103,21 @@ class OrdersTable
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
-                //
+                \Filament\Tables\Filters\SelectFilter::make('payment_status')
+                    ->label('Payment status')
+                    ->options([
+                        'paid' => 'Paid',
+                        'pending' => 'Pending',
+                        'failed' => 'Failed',
+                        'cancelled' => 'Cancelled',
+                        'expired' => 'Expired',
+                    ]),
+                \Filament\Tables\Filters\SelectFilter::make('payment_provider')
+                    ->label('Gateway')
+                    ->options(['nomod' => 'Nomod', 'stripe' => 'Stripe (history)', 'mock' => 'Mock (test)']),
+                \Filament\Tables\Filters\Filter::make('refunded')
+                    ->label('Refunded')
+                    ->query(fn ($query) => $query->whereNotNull('refund_status')),
             ])
             ->recordActions([
                 \Filament\Actions\Action::make('accept')
