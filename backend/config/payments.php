@@ -7,7 +7,8 @@ return [
     | mock   = simulated provider for local/staging tests (never charges)
     | stripe = legacy provider, kept only as a rollback path
     */
-    'provider' => env('PAYMENT_PROVIDER', 'mock'),
+    // Auto: as soon as NOMOD_API_KEY is set, Nomod is used. PAYMENT_PROVIDER only overrides it.
+    'provider' => env('PAYMENT_PROVIDER') ?: (env('NOMOD_API_KEY') ? 'nomod' : 'mock'),
 
     'currency' => env('PAYMENT_CURRENCY', 'AED'),
 

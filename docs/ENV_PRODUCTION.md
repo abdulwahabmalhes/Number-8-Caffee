@@ -15,7 +15,6 @@ LOG_LEVEL=error
 ## 2. الدفع — Nomod
 
 ```env
-PAYMENT_PROVIDER=nomod
 PAYMENT_CURRENCY=AED
 NOMOD_API_KEY=            # الـ API key من Nomod (نوع Hosted Checkout)
 NOMOD_WEBHOOK_SECRET=     # الـ Signing secret للـ webhook، بيبلّش بـ whsec_
@@ -28,7 +27,8 @@ PAYMENT_RETURN_BASE_URL=  # اتركه فاضي (بياخد APP_URL)
   `https://no8.ae/api/v1/payments/webhook/nomod`
   وانسخ الـ Signing secret منه.
 
-> قبل ما تحط `PAYMENT_PROVIDER=nomod` جرّب بـ `PAYMENT_PROVIDER=mock` (ما بيسحب مصاري).
+> أول ما تحط `NOMOD_API_KEY` الدفع بيشتغل على Nomod فوراً، بدون أي إعداد تاني.
+> بدون مفتاح: بوابة تجريبية (mock) على التطوير، ورسالة "الدفع غير مفعّل" على الإنتاج.
 > الرجوع لـ Stripe بأي وقت: `PAYMENT_PROVIDER=stripe`.
 
 ## 3. الدخول والصلاحيات
