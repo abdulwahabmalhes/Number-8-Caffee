@@ -221,7 +221,7 @@ class PaymentController extends Controller
         } catch (\Illuminate\Validation\ValidationException $e) {
             throw $e;
         } catch (PaymentException $e) {
-            Log::warning('Checkout creation failed: ' . $e->getMessage());
+            Log::error('Checkout creation failed: ' . $e->getMessage());
 
             return response()->json([
                 'success' => false,
@@ -445,6 +445,7 @@ class PaymentController extends Controller
     private function orderFromWebhookData(array $data): ?Order
     {
         $candidates = [
+            $data['metadata']['orderId'] ?? null,
             $data['metadata']['order_id'] ?? null,
             $data['reference_id'] ?? null,
         ];

@@ -68,36 +68,63 @@ class NomodGateway implements PaymentGateway
             'failure_url' => $urls['failure'],
             'cancelled_url' => $urls['cancelled'],
             'metadata' => [
-                'order_id' => (string) $order->id,
-                'order_number' => (string) $order->order_number,
+                // Nomod: metadata keys must be alphanumeric (no underscores).
+                'orderId' => (string) $order->id,
+                'orderNumber' => (string) $order->order_number,
             ],
         ];
 
-        $customer = $order->customer;
-        if ($customer) {
-            $c = array_filter([
-                'first_name' => $customer->name ?? null,
-                'email' => $customer->email ?? null,
-                'phone_number' => $customer->phone ?? null,
-            ]);
-            if ($c) {
-                $payload['customer'] = $c;
-            }
-        }
+        // 'customer' is deliberately not sent: Nomod makes email, first_name, last_name and
+        // phone_number all mandatory inside it, and the app only collects a phone number.
 
         $res = $this->request('post', '/checkout', $payload);
         $data = $res->json();
 
         if (!$res->successful() || empty($data['id']) || empty($data['url'])) {
-            Log::warning('Nomod create checkout failed', [
+            // error level: production runs with LOG_LEVEL=error and this must be visible.
+            Log::error('Nomod create checkout failed', [
                 'order_id' => $order->id,
                 'http_status' => $res->status(),
                 'error_code' => $data['error']['code'] ?? null,
+                'error_message' => mb_substr((string) ($data['error']['message'] ?? ''), 0, 300),
             ]);
             throw new PaymentException('Payment gateway rejected the checkout request');
         }
 
         return new CheckoutSession((string) $data['id'], (string) $data['url']);
+    }
+
+    /**
+     * Creates a 10.00 checkout (nobody is charged) and deletes it, to check the key and connection.
+     *
+     * @return array{ok: bool, http_status: int, error_code: ?string, error_message: ?string, deleted: bool}
+     */
+    public function diagnose(): array
+    {
+        $url = rtrim((string) config('app.url'), '/');
+        $res = $this->request('post', '/checkout', [
+            'reference_id' => 'N8-DIAGNOSE-' . time(),
+            'amount' => '10.00',
+            'currency' => strtoupper(config('payments.currency', 'AED')),
+            'items' => [[
+                'item_id' => '1', 'name' => 'Connection test', 'quantity' => 1,
+                'unit_amount' => '10.00', 'total_amount' => '10.00', 'net_amount' => '10.00',
+            ]],
+            'discount' => '0.00',
+            'success_url' => $url,
+            'failure_url' => $url,
+            'cancelled_url' => $url,
+        ]);
+        $data = $res->json();
+        $ok = $res->successful() && !empty($data['id']) && !empty($data['url']);
+
+        return [
+            'ok' => $ok,
+            'http_status' => $res->status(),
+            'error_code' => $data['error']['code'] ?? null,
+            'error_message' => $data['error']['message'] ?? null,
+            'deleted' => $ok && $this->request('delete', '/checkout/' . rawurlencode((string) $data['id']))->successful(),
+        ];
     }
 
     public function retrieveCheckout(string $checkoutId): CheckoutStatus
@@ -139,7 +166,11 @@ class NomodGateway implements PaymentGateway
                 ->asJson()
                 ->timeout(config('payments.nomod.timeout', 15));
 
-            return $method === 'get' ? $http->get($path) : $http->post($path, $body);
+            return match ($method) {
+                'get' => $http->get($path),
+                'delete' => $http->delete($path),
+                default => $http->post($path, $body),
+            };
         } catch (ConnectionException $e) {
             throw new PaymentException('Payment gateway timed out', 0, $e);
         }

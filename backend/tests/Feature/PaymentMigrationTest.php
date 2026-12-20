@@ -229,12 +229,36 @@ class PaymentMigrationTest extends TestCase
                 && str_starts_with($b['reference_id'], 'N8-')
                 && $b['items'][0]['quantity'] === 2 && $b['items'][0]['unit_amount'] === '18.50'
                 && str_contains($b['success_url'], '/api/v1/payments/return')
-                && isset($b['failure_url'], $b['cancelled_url']);
+                && isset($b['failure_url'], $b['cancelled_url'])
+                // Nomod rejects a partial customer object (email + last_name are mandatory in it).
+                && !isset($b['customer'])
+                && collect($b['metadata'])->keys()->every(fn ($k) => ctype_alnum($k));
         });
 
         $order = Order::first();
         $this->assertSame('nomod', $order->payment_provider);
         $this->assertSame('chk-123', $order->payment_reference);
+    }
+
+    public function test_nomod_rejection_returns_error_and_leaves_no_order(): void
+    {
+        config(['payments.provider' => 'nomod']);
+        Http::fake(['api.nomod.com/*' => Http::response(['error' => ['code' => 'field_required', 'message' => 'x']], 400)]);
+
+        $this->postJson('/api/v1/payments/checkout', $this->cart())->assertStatus(502)->assertJson(['success' => false]);
+        $this->assertSame(0, Order::count());
+    }
+
+    public function test_diagnose_command_reports_result_and_deletes_checkout(): void
+    {
+        Http::fake(['api.nomod.com/*' => Http::sequence()
+            ->push(['id' => 'chk-d', 'url' => 'https://checkout.nomod.com/chk-d'], 200)
+            ->push(null, 204)
+            ->push(['error' => ['code' => 'not_authenticated', 'message' => 'bad key']], 401)]);
+
+        $this->artisan('payments:diagnose')->expectsOutputToContain('OK')->assertSuccessful();
+        Http::assertSent(fn ($r) => $r->method() === 'DELETE' && str_ends_with($r->url(), '/checkout/chk-d'));
+        $this->artisan('payments:diagnose')->expectsOutputToContain('not_authenticated')->assertFailed();
     }
 
     public function test_nomod_paid_checkout_confirms_order(): void
